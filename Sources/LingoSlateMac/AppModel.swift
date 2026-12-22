@@ -43,7 +43,9 @@ final class AppModel: ObservableObject {
             }
         }
     }
+    /// Not remembered: a lecture started with the meeting setting would record silence.
     @Published var audioSource: AudioSource = .microphone
+    @Published private(set) var isSystemAudioMissing = false
     @Published private(set) var lifecycleState: SessionLifecycleState = .idle {
         didSet { updateBackgroundActivity() }
     }
@@ -91,6 +93,8 @@ final class AppModel: ObservableObject {
     private let sonioxRecognitionFactory: (String) -> any SpeechRecognitionEngine
     private let recordingTranscriberFactory: (String) -> any RecordingTranscriptionEngine
     private let audioCaptureFactory: (String?) -> any AudioCaptureEngine
+    private let systemAudioCaptureFactory:
+        (_ includesMicrophone: Bool, _ microphoneUID: String?) -> any AudioCaptureEngine
     private let correctionStore: TranscriptCorrectionStore
     private let summaryEngine = DeterministicSummaryEngine()
     let translationEngine = AppleTranslationEngine()
@@ -179,6 +183,9 @@ final class AppModel: ObservableObject {
         },
         audioCaptureFactory: @escaping (String?) -> any AudioCaptureEngine = {
             MicrophoneAudioCapture(deviceUID: $0)
+        },
+        systemAudioCaptureFactory: @escaping (Bool, String?) -> any AudioCaptureEngine = {
+            SystemAudioCapture(includesMicrophone: $0, microphoneUID: $1)
         }
     ) {
         let sessionDirectoryURL = sessionDirectoryURL ?? Self.sessionDirectory()
@@ -192,6 +199,7 @@ final class AppModel: ObservableObject {
         self.sonioxRecognitionFactory = sonioxRecognitionFactory
         self.recordingTranscriberFactory = recordingTranscriberFactory
         self.audioCaptureFactory = audioCaptureFactory
+        self.systemAudioCaptureFactory = systemAudioCaptureFactory
         let devices = MicrophoneDeviceCatalog.availableInputDevices()
         availableInputDevices = devices
         let storedDeviceUID = settingsDefaults.string(forKey: Self.selectedInputDeviceKey)
@@ -302,7 +310,6 @@ final class AppModel: ObservableObject {
 
     var canStart: Bool {
         lifecycleState == .idle
-            && audioSource == .microphone
             && !isWarmingUp
             && !isTestingMicrophone
     }
@@ -420,7 +427,11 @@ final class AppModel: ObservableObject {
         if sessionPreparationDiagnostics != nil {
             warmupDiagnostics = sessionPreparationDiagnostics
         }
-        let capture = audioCaptureFactory(selectedInputDeviceUID)
+        let capture = switch audioSource {
+        case .microphone: audioCaptureFactory(selectedInputDeviceUID)
+        case .systemAudio: systemAudioCaptureFactory(false, nil)
+        case .mixed: systemAudioCaptureFactory(true, selectedInputDeviceUID)
+        }
         let shouldRunPostClassOptimization = processingMode == .highAccuracy
         let audioBuffer = postClassAudioBuffer
 
@@ -444,6 +455,7 @@ final class AppModel: ObservableObject {
         startedAt = nil
         inputLevelMeter.level = 0
         isInputLevelLow = false
+        isSystemAudioMissing = false
         inputQualityMonitor.reset()
         captureSampleRate = nil
         lastCheckpointedProgress = TranscriptProgress()
@@ -452,7 +464,7 @@ final class AppModel: ObservableObject {
         hasCaptionProblem = false
         isCompletingSession = false
         isHandlingFailure = false
-        statusMessage = "正在检查麦克风权限"
+        statusMessage = "正在准备收音"
 
         if processingMode == .highAccuracy {
             Task { [weak self] in
@@ -544,6 +556,8 @@ final class AppModel: ObservableObject {
                         guard continuesRecording == true else { return }
                         forwardsToRecognition = false
                     }
+                case let .systemAudioMissing(isMissing):
+                    await self?.receiveSystemAudioMissing(isMissing)
                 case let .failed(message):
                     await self?.markFailed(message)
                     return
@@ -993,6 +1007,7 @@ final class AppModel: ObservableObject {
         startedAt = nil
         inputLevelMeter.level = 0
         isInputLevelLow = false
+        isSystemAudioMissing = false
         inputQualityMonitor.reset()
         captureSampleRate = nil
         lastCheckpointedProgress = TranscriptProgress()
@@ -1204,7 +1219,12 @@ final class AppModel: ObservableObject {
         if isLow != isInputLevelLow { isInputLevelLow = isLow }
     }
 
+    private func receiveSystemAudioMissing(_ isMissing: Bool) {
+        isSystemAudioMissing = isMissing
+    }
+
     private func receiveCaptureStopped() {
+        isSystemAudioMissing = false
         if currentDocument?.endedAt == nil {
             currentDocument?.endedAt = Date()
         }

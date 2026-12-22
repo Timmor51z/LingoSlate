@@ -68,7 +68,18 @@ Turn off **Show Chinese** to practise listening with English-only subtitles. Tra
 
 During a session select the picture-in-picture button, or press ⇧⌘M. The main window moves to the Dock and a caption strip stays above other apps, including full-screen meetings. Drag it anywhere, resize it from its edges, and use its menu to change the text size or hide the English line.
 
-LingoSlate only hears the microphone. Use speakers rather than headphones when you want captions for the other people in a video meeting. If you share your entire screen, others see the strip too; share a single window or tab instead.
+If you share your entire screen, others see the strip too; share a single window or tab instead.
+
+### Caption a meeting with headphones on
+
+Before starting, change the audio source at the bottom of the window:
+
+- **电脑声音** captions what the Mac plays, such as the other people in the meeting.
+- **电脑声音 + 麦克风** adds your own voice. Use it only with headphones; with speakers the microphone hears the meeting a second time.
+
+macOS asks for permission to record system audio the first time. If captions stay empty and the status bar says no computer audio was heard, allow LingoSlate under Privacy & Security in System Settings. Everything the Mac plays is captured, so mute music and notifications. The source returns to the microphone when the app restarts.
+
+Tell the other participants before you record or transcribe them.
 
 ### Add markers
 

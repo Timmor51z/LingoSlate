@@ -247,7 +247,10 @@ struct ClassroomWorkspaceView: View {
             Label(model.statusMessage, systemImage: statusIcon)
                 .foregroundStyle(statusColor)
 
-            Label(audioSourceLabel, systemImage: "mic.fill")
+            Label(
+                audioSourceLabel,
+                systemImage: model.audioSource == .microphone ? "mic.fill" : "headphones"
+            )
                 .foregroundStyle(.secondary)
 
             if model.processingMode == .soniox {
@@ -261,7 +264,7 @@ struct ClassroomWorkspaceView: View {
                 )
             }
 
-            if model.isActive, model.audioSource == .microphone {
+            if model.isActive {
                 InputLevelView(meter: model.inputLevelMeter)
 
                 if let sampleRate = model.captureSampleRate {
@@ -270,7 +273,14 @@ struct ClassroomWorkspaceView: View {
                         .foregroundStyle(.tertiary)
                 }
 
-                if model.isInputLevelLow {
+                if model.isSystemAudioMissing {
+                    Label("还没听到电脑声音", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .help(
+                            "会议开始播放声音后会自动消失。如果一直显示，请在“系统设置 › 隐私与安全性”"
+                                + "的系统录音权限中允许 LingoSlate"
+                        )
+                } else if model.isInputLevelLow, model.audioSource != .systemAudio {
                     Label("收音偏弱", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .help("连续收音偏弱，建议将 Mac 或 iPhone 麦克风靠近讲者")
@@ -399,18 +409,16 @@ struct ClassroomWorkspaceView: View {
 
             Picker("音频", selection: $model.audioSource) {
                 Label("麦克风", systemImage: "mic").tag(AudioSource.microphone)
-                Label("系统音频", systemImage: "speaker.wave.2")
-                    .tag(AudioSource.systemAudio)
-                    .disabled(true)
-                Label("混合", systemImage: "waveform")
+                Label("电脑声音", systemImage: "headphones").tag(AudioSource.systemAudio)
+                Label("电脑声音 + 麦克风", systemImage: "headphones")
                     .tag(AudioSource.mixed)
-                    .disabled(true)
             }
             .labelsHidden()
-            .frame(width: 150)
+            .frame(width: 170)
+            .help("戴耳机开网络会议时选“电脑声音”；自己说的话也要字幕时再加麦克风")
             .disabled(model.isActive)
 
-            if model.audioSource == .microphone {
+            if model.audioSource != .systemAudio {
                 Picker("麦克风", selection: $model.selectedInputDeviceUID) {
                     Text("系统默认麦克风").tag(nil as String?)
                     ForEach(model.availableInputDevices) { device in
@@ -483,9 +491,9 @@ struct ClassroomWorkspaceView: View {
                 $0.uid == model.selectedInputDeviceUID
             }?.name ?? "麦克风"
         case .systemAudio:
-            return "系统音频"
+            return "电脑声音"
         case .mixed:
-            return "混合音频"
+            return "电脑声音 + 麦克风"
         }
     }
 

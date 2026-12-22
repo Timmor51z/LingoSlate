@@ -69,16 +69,11 @@ final class FloatingCaptionController: NSObject {
     private func makePanel() -> NSPanel {
         let panel = NSPanel(
             contentRect: .zero,
-            styleMask: [.titled, .resizable, .fullSizeContentView, .nonactivatingPanel],
+            styleMask: [.borderless, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: true
         )
         panel.title = "悬浮字幕"
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
-        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-            panel.standardWindowButton(button)?.isHidden = true
-        }
         panel.isReleasedWhenClosed = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -132,8 +127,7 @@ struct FloatingCaptionView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Color.black.opacity(0.78))
-        .ignoresSafeArea()
+        .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 10))
         .environment(\.colorScheme, .dark)
     }
 
@@ -142,6 +136,7 @@ struct FloatingCaptionView: View {
         if model.lifecycleState != .running || model.hasCaptionProblem {
             return model.statusMessage
         }
+        if model.isSystemAudioMissing { return "还没听到电脑声音，请检查系统录音权限" }
         let snapshot = transcript.snapshot
         return snapshot.finalSegments.isEmpty && snapshot.provisionalSegment == nil
             ? "正在收听，等待字幕"

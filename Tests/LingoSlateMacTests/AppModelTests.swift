@@ -426,6 +426,41 @@ final class AppModelTests: XCTestCase {
     }
 
     @MainActor
+    func testMeetingSourcesUseSystemAudio() async throws {
+        for (source, includesMicrophone) in [(AudioSource.systemAudio, false), (.mixed, true)] {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LingoSlateSystemAudio-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let suiteName = "LingoSlateSystemAudioDefaults-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            var requested: [Bool] = []
+            let model = AppModel(
+                profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+                settingsDefaults: defaults,
+                sessionDirectoryURL: directory,
+                recognitionEngineFactory: { _ in CompletingTestRecognitionEngine() },
+                audioCaptureFactory: { _ in
+                    XCTFail("Expected system audio")
+                    return FailingTestAudioCapture()
+                },
+                systemAudioCaptureFactory: { includesMicrophone, _ in
+                    requested.append(includesMicrophone)
+                    return FailingTestAudioCapture()
+                }
+            )
+
+            model.audioSource = source
+            XCTAssertTrue(model.canStart)
+            model.startSession()
+            try await waitUntil { model.lifecycleState == .running }
+            XCTAssertEqual(requested, [includesMicrophone])
+            model.stopSession()
+            try await waitUntil { model.lifecycleState == .completed }
+        }
+    }
+
+    @MainActor
     func testProcessingModeIsRemembered() throws {
         let suiteName = "LingoSlateProcessingMode-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

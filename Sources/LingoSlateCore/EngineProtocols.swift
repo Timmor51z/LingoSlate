@@ -26,6 +26,8 @@ public enum AudioCaptureEvent: Sendable {
     case started(sampleRate: Double)
     case frame(AudioFrame)
     case inputLevel(Float)
+    /// Whether the Mac has played nothing yet, which is also how a denied permission looks.
+    case systemAudioMissing(Bool)
     case failed(message: String)
     case stopped
 }

@@ -24,7 +24,7 @@ LingoSlate is an open-source bilingual lecture and meeting companion for English
 
 | Platform | Minimum version | Processing options | Audio source |
 | --- | --- | --- | --- |
-| macOS | macOS 15 | Energy-saving local, high-accuracy local, or Soniox | Microphone |
+| macOS | macOS 15 | Energy-saving local, high-accuracy local, or Soniox | Microphone, computer audio, or both |
 | iPhone | iOS 18 | Soniox through a self-hosted broker | Microphone |
 
 System-audio and mixed-audio capture are visible as future options in the macOS interface but are currently disabled. The supported public workflow is microphone capture.

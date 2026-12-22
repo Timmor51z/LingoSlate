@@ -52,7 +52,6 @@ public enum MicrophoneCaptureError: LocalizedError, Sendable {
 
 public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
     private static let outputSampleRate = 16_000.0
-    private static let maximumRecordingSampleRate = 48_000.0
 
     public nonisolated let events: AsyncStream<AudioCaptureEvent>
     public nonisolated let recordingFrames: AsyncStream<AudioFrame>
@@ -108,20 +107,7 @@ public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
     }
 
     public func requestPermission() async -> Bool {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized:
-            return true
-        case .notDetermined:
-            return await withCheckedContinuation { continuation in
-                AVCaptureDevice.requestAccess(for: .audio) { granted in
-                    continuation.resume(returning: granted)
-                }
-            }
-        case .denied, .restricted:
-            return false
-        @unknown default:
-            return false
-        }
+        await MicrophonePermission.request()
     }
 
     public func start() async throws {
@@ -159,34 +145,14 @@ public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw MicrophoneCaptureError.unavailable
         }
-        guard let outputFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: Self.outputSampleRate,
-            channels: 1,
-            interleaved: false
-        ), let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-            throw MicrophoneCaptureError.invalidFormat
-        }
-
-        let recordingSampleRate = self.recordingSampleRate
-            ?? min(inputFormat.sampleRate, Self.maximumRecordingSampleRate)
-        self.recordingSampleRate = recordingSampleRate
-        guard let recordingFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: recordingSampleRate,
-            channels: 1,
-            interleaved: false
-        ), let recordingConverter = AVAudioConverter(from: inputFormat, to: recordingFormat) else {
-            throw MicrophoneCaptureError.invalidFormat
-        }
-
-        let tapState = TapState(
-            converter: converter,
-            recordingConverter: recordingConverter,
+        let tapState = try TapState(
+            inputFormat: inputFormat,
+            recordingSampleRate: recordingSampleRate,
             continuation: continuation,
             recordingContinuation: recordingContinuation,
             counters: self.tapState?.diagnosticCounters ?? (0, 0, 0)
         )
+        recordingSampleRate = tapState.recordingSampleRate
         inputNode.installTap(
             onBus: 0,
             bufferSize: 2_048,
@@ -293,7 +259,26 @@ public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
     }
 }
 
-private enum CoreAudioInputDevices {
+enum MicrophonePermission {
+    static func request() async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            return true
+        case .notDetermined:
+            return await withCheckedContinuation { continuation in
+                AVCaptureDevice.requestAccess(for: .audio) { granted in
+                    continuation.resume(returning: granted)
+                }
+            }
+        case .denied, .restricted:
+            return false
+        @unknown default:
+            return false
+        }
+    }
+}
+
+enum CoreAudioInputDevices {
     struct Device {
         var id: AudioDeviceID
         var uid: String
@@ -336,8 +321,48 @@ private enum CoreAudioInputDevices {
     }
 
     static func defaultDevice() -> Device? {
+        guard let id = defaultDeviceID(kAudioHardwarePropertyDefaultInputDevice) else {
+            return nil
+        }
+        return devices().first { $0.id == id }
+    }
+
+    static func defaultOutputDevice() -> Device? {
+        guard let id = defaultDeviceID(kAudioHardwarePropertyDefaultOutputDevice),
+              let uid = stringProperty(kAudioDevicePropertyDeviceUID, deviceID: id) else {
+            return nil
+        }
+        return Device(
+            id: id,
+            uid: uid,
+            name: stringProperty(kAudioObjectPropertyName, deviceID: id) ?? uid
+        )
+    }
+
+    static func sampleRate(of deviceID: AudioDeviceID) -> Double? {
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var sampleRate = Float64(0)
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(
+            deviceID,
+            &address,
+            0,
+            nil,
+            &size,
+            &sampleRate
+        ) == noErr, sampleRate > 0 else { return nil }
+        return sampleRate
+    }
+
+    private static func defaultDeviceID(
+        _ selector: AudioObjectPropertySelector
+    ) -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -350,8 +375,8 @@ private enum CoreAudioInputDevices {
             nil,
             &size,
             &id
-        ) == noErr else { return nil }
-        return devices().first { $0.id == id }
+        ) == noErr, id != kAudioObjectUnknown else { return nil }
+        return id
     }
 
     static func device(forUID uid: String) -> Device? {
@@ -443,7 +468,11 @@ enum MicrophoneRouteChangePolicy {
     }
 }
 
-private final class TapState: @unchecked Sendable {
+/// Converts captured buffers for recognition and for the recording.
+final class TapState: @unchecked Sendable {
+    private static let recognitionSampleRate = 16_000.0
+    private static let maximumRecordingSampleRate = 48_000.0
+
     private let converter: AVAudioConverter
     private let recordingConverter: AVAudioConverter
     private let continuation: AsyncStream<AudioCaptureEvent>.Continuation
@@ -455,20 +484,36 @@ private final class TapState: @unchecked Sendable {
     private var lastLevelEmissionTime: TimeInterval = 0
 
     init(
-        converter: AVAudioConverter,
-        recordingConverter: AVAudioConverter,
+        inputFormat: AVAudioFormat,
+        recordingSampleRate: Double?,
         continuation: AsyncStream<AudioCaptureEvent>.Continuation,
         recordingContinuation: AsyncStream<AudioFrame>.Continuation,
         counters: (Int, Int, Int)
-    ) {
-        self.converter = converter
-        self.recordingConverter = recordingConverter
+    ) throws {
+        func makeConverter(sampleRate: Double) throws -> AVAudioConverter {
+            guard let format = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: sampleRate,
+                channels: 1,
+                interleaved: false
+            ), let converter = AVAudioConverter(from: inputFormat, to: format) else {
+                throw MicrophoneCaptureError.invalidFormat
+            }
+            return converter
+        }
+        converter = try makeConverter(sampleRate: Self.recognitionSampleRate)
+        recordingConverter = try makeConverter(
+            sampleRate: recordingSampleRate
+                ?? min(inputFormat.sampleRate, Self.maximumRecordingSampleRate)
+        )
         self.continuation = continuation
         self.recordingContinuation = recordingContinuation
         recognitionDroppedFrameCount = counters.0
         recordingDroppedFrameCount = counters.1
         routeChangeCount = counters.2
     }
+
+    var recordingSampleRate: Double { recordingConverter.outputFormat.sampleRate }
 
     var diagnosticCounters: (Int, Int, Int) {
         diagnosticsLock.withLock {
