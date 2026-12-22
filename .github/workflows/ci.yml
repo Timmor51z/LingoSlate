@@ -35,6 +35,19 @@ jobs:
           -destination 'generic/platform=iOS Simulator'
           CODE_SIGNING_ALLOWED=NO
 
+  # Intel has no MLX, so this also covers building without the Metal library.
+  release-app-intel:
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift package resolve
+      - run: ./scripts/build-macos-app.sh
+      - name: Check the bundle
+        run: |
+          codesign --verify --deep --strict .build/LingoSlate.app
+          lipo -archs .build/LingoSlate.app/Contents/MacOS/LingoSlate
+
   key-broker:
     runs-on: ubuntu-latest
     defaults:
