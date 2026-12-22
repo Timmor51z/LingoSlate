@@ -6,6 +6,68 @@ import XCTest
 
 final class WorkspaceRenderingTests: XCTestCase {
     @MainActor
+    func testFloatingCaptionsRenderTheNewestWords() throws {
+        func segment(_ source: String, _ translation: String?) -> TranscriptSegment {
+            TranscriptSegment(
+                startTime: 0,
+                endTime: 1,
+                sourceText: source,
+                translatedText: translation,
+                state: .final,
+                provider: "test"
+            )
+        }
+        let snapshot = TranscriptSnapshot(
+            finalSegments: [
+                segment("Welcome back, everyone.", "欢迎大家回来。"),
+                segment(
+                    "Last week we compared the three cloud service models.",
+                    "上周我们比较了三种云服务模型。"
+                ),
+            ],
+            provisionalSegment: segment(
+                "Today we look at who is responsible for security in each of them,",
+                "今天我们来看看在每种模型中，由谁来负责安全，"
+            )
+        )
+        let segments = FloatingCaptionContent.latestSegments(in: snapshot)
+        XCTAssertEqual(segments.map(\.sourceText).last, snapshot.provisionalSegment?.sourceText)
+
+        let renderer = ImageRenderer(
+            content: FloatingCaptionContent(
+                segments: segments,
+                notice: nil,
+                fontSize: 22,
+                showsEnglish: true
+            )
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(width: 760, height: 116)
+            .background(Color.black.opacity(0.78))
+        )
+        renderer.scale = 2
+        let image = try XCTUnwrap(renderer.nsImage)
+        XCTAssertEqual(image.size, CGSize(width: 760, height: 116))
+
+        if let outputPath = ProcessInfo.processInfo.environment["LINGOSLATE_FLOATING_SNAPSHOT"] {
+            let data = try XCTUnwrap(image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
+            try XCTUnwrap(data.representation(using: .png, properties: [:]))
+                .write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+        }
+    }
+
+    @MainActor
+    func testFloatingCaptionsStartAtTheTopOfTheScreen() {
+        let screen = NSRect(x: 0, y: 40, width: 1_440, height: 820)
+        let frame = FloatingCaptionController.defaultFrame(in: screen)
+
+        XCTAssertTrue(screen.contains(frame))
+        XCTAssertEqual(frame.midX, screen.midX)
+        XCTAssertLessThan(frame.height, screen.height / 6)
+        XCTAssertGreaterThan(frame.minY, screen.midY)
+    }
+
+    @MainActor
     func testSummaryViewRendersAtMinimumWorkspaceWidth() throws {
         let summary = SessionSummary(
             overview: [

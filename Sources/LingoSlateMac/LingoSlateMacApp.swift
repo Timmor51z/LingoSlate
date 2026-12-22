@@ -4,15 +4,23 @@ import SwiftUI
 
 @main
 struct LingoSlateMacApp: App {
+    static let mainWindowID = "classroom"
+
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
         // One microphone and one session, so there is only one window.
-        Window("LingoSlate", id: "classroom") {
+        Window("LingoSlate", id: Self.mainWindowID) {
             ClassroomWorkspaceView(model: appDelegate.model)
         }
         .defaultSize(width: 1_000, height: 680)
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .windowArrangement) {
+                Button("切换悬浮字幕") { appDelegate.model.showsFloatingCaptions.toggle() }
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+            }
+        }
 
         Settings {
             UserProfileSettingsView(
@@ -32,9 +40,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         profileStore: profileStore,
         sonioxCredentialStore: sonioxCredentialStore
     )
+    private var floatingCaptions: FloatingCaptionController?
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        floatingCaptions = FloatingCaptionController(model: model)
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(occlusionStateDidChange(_:)),

@@ -179,6 +179,12 @@ struct ClassroomWorkspaceView: View {
 
     private var sessionActions: some View {
         HStack(spacing: 8) {
+            Button(action: { model.showsFloatingCaptions = true }) {
+                Image(systemName: "pip.enter")
+            }
+            .help("悬浮字幕：收起主窗口，把字幕条置顶（⇧⌘M）")
+            .disabled(!model.isActive)
+
             Button(action: { isShowingHistory = true }) {
                 Image(systemName: "clock.arrow.circlepath")
             }
@@ -302,7 +308,15 @@ struct ClassroomWorkspaceView: View {
 
     @ViewBuilder
     private var transcriptSurface: some View {
-        if model.lifecycleState == .completed {
+        if model.showsFloatingCaptions {
+            // Drawing the same captions twice would only cost power.
+            ContentUnavailableView {
+                Label("字幕正在悬浮窗中显示", systemImage: "pip")
+            } actions: {
+                Button("回到主窗口") { model.showsFloatingCaptions = false }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if model.lifecycleState == .completed {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Picker("课后内容", selection: $completedSurface) {

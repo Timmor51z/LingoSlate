@@ -60,6 +60,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var isInputLevelLow = false
     /// Captions are interrupted while the recording continues.
     @Published private(set) var hasCaptionProblem = false
+    @Published var showsFloatingCaptions = false
     @Published private(set) var availableInputDevices: [MicrophoneInputDevice] = []
     @Published var selectedInputDeviceUID: String? {
         didSet {

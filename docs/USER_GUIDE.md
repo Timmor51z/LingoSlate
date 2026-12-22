@@ -64,6 +64,12 @@ The workspace shows:
 
 Turn off **Show Chinese** to practise listening with English-only subtitles. Translation continues in the background and remains available in the saved session.
 
+### Keep captions above a meeting
+
+During a session select the picture-in-picture button, or press ⇧⌘M. The main window moves to the Dock and a caption strip stays above other apps, including full-screen meetings. Drag it anywhere, resize it from its edges, and use its menu to change the text size or hide the English line.
+
+LingoSlate only hears the microphone. Use speakers rather than headphones when you want captions for the other people in a video meeting. If you share your entire screen, others see the strip too; share a single window or tab instead.
+
 ### Add markers
 
 Use the marker buttons while listening:

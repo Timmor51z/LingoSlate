@@ -27,6 +27,13 @@ jobs:
           restore-keys: swift-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.resolved') }}-
       - name: Test
         run: swift test --disable-sandbox
+        env:
+          LINGOSLATE_FLOATING_SNAPSHOT: ${{ runner.temp }}/floating-captions.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-snapshots
+          path: ${{ runner.temp }}/*.png
+          retention-days: 7
       - name: Build iOS library
         run: >-
           xcodebuild build -quiet
