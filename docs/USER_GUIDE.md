@@ -185,6 +185,6 @@ Quitting during a class saves it first, which can take up to a minute. After a c
 
 ### Disk usage is growing
 
-During a class the recording is stored uncompressed, about 350 MB per hour at 48 kHz. It is converted to a much smaller M4A when the class ends.
+During a class the recording is stored uncompressed, about 115 MB per hour (16 kHz mono). It is converted to a much smaller M4A when the class ends.
 
 Recordings use approximately 22 MB per hour, while optional models use several gigabytes. Export sessions you need, delete sessions from History, and remove model caches only when you are prepared to download them again.
