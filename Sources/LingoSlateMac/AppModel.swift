@@ -12,6 +12,12 @@ final class InputLevelMeter: ObservableObject {
     @Published fileprivate(set) var level: Float = 0
 }
 
+/// Changes with every recognized word, so only the transcript list observes it.
+@MainActor
+final class LiveTranscript: ObservableObject {
+    @Published fileprivate(set) var snapshot = TranscriptSnapshot()
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var courseName = ""
@@ -36,8 +42,9 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var audioSource: AudioSource = .microphone
-    @Published private(set) var lifecycleState: SessionLifecycleState = .idle
-    @Published private(set) var snapshot = TranscriptSnapshot()
+    @Published private(set) var lifecycleState: SessionLifecycleState = .idle {
+        didSet { updateBackgroundActivity() }
+    }
     @Published private(set) var markers: [SessionMarker] = []
     @Published private(set) var statusMessage = "就绪"
     @Published private(set) var startedAt: Date?
@@ -63,6 +70,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var isTestingMicrophone = false
 
     let inputLevelMeter = InputLevelMeter()
+    let transcript = LiveTranscript()
+    private(set) var snapshot = TranscriptSnapshot() {
+        didSet { if isDisplayVisible { transcript.snapshot = snapshot } }
+    }
+    private var isDisplayVisible = true
+    private var lastLevelUpdate: TimeInterval = 0
+    private var backgroundActivity: (any NSObjectProtocol)?
     private let stateMachine = SessionStateMachine()
     private let sessionDirectoryURL: URL
     private let sessionStore: SessionStore
@@ -111,7 +125,8 @@ final class AppModel: ObservableObject {
 
     private static let selectedInputDeviceKey = "lingoslate.selected-input-device.v1"
     private static let processingModeKey = "lingoslate.processing-mode.v1"
-    private static let snapshotRefreshInterval = Duration.milliseconds(200)
+    private static let snapshotRefreshInterval = Duration.milliseconds(100)
+    private static let levelRefreshInterval: TimeInterval = 0.25
     private static let checkpointInterval = Duration.seconds(15)
     private static let terminationTimeout = Duration.seconds(60)
     private static let sleepSessionIDKey = "lingoslate.active-session-sleep-id.v1"
@@ -119,6 +134,27 @@ final class AppModel: ObservableObject {
     private static let sleepAutoStopInterval: TimeInterval = 10 * 60
 
     var storedSessionDirectoryURL: URL { sessionDirectoryURL }
+
+    /// Nobody sees a covered or minimized window, so stop redrawing it until it returns.
+    func setDisplayVisible(_ isVisible: Bool) {
+        guard isVisible != isDisplayVisible else { return }
+        isDisplayVisible = isVisible
+        if isVisible { transcript.snapshot = snapshot }
+    }
+
+    /// Without this, macOS may slow the app down once its window is hidden, or let the Mac
+    /// sleep during a class. The display can still turn off.
+    private func updateBackgroundActivity() {
+        if isActive, backgroundActivity == nil {
+            backgroundActivity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiated,
+                reason: "Recording a class"
+            )
+        } else if !isActive, let activity = backgroundActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            backgroundActivity = nil
+        }
+    }
 
     init(
         profileStore: UserProfileStore = UserProfileStore(),
@@ -1099,11 +1135,12 @@ final class AppModel: ObservableObject {
     }
 
     private func receiveInputLevel(_ level: Float) {
-        inputLevelMeter.level = level
-        let isLow = inputQualityMonitor.record(
-            level: level,
-            at: ProcessInfo.processInfo.systemUptime
-        )
+        let now = ProcessInfo.processInfo.systemUptime
+        if isDisplayVisible, now - lastLevelUpdate >= Self.levelRefreshInterval {
+            lastLevelUpdate = now
+            inputLevelMeter.level = level
+        }
+        let isLow = inputQualityMonitor.record(level: level, at: now)
         if isLow != isInputLevelLow { isInputLevelLow = isLow }
     }
 

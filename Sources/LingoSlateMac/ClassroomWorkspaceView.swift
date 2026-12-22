@@ -10,21 +10,12 @@ struct ClassroomWorkspaceView: View {
         case lecturerName
     }
 
-    private struct TranscriptScrollKey: Equatable {
-        var finalCount: Int
-        var latestSourceLength: Int
-        var latestTranslationLength: Int
-        var provisionalID: UUID?
-        var provisionalLength: Int
-    }
-
     @Environment(\.openSettings) private var openSettings
     @AppStorage("lingoslate.show-live-translation.v1") private var showsLiveTranslation = true
     @StateObject private var model: AppModel
     @State private var completedSurface: CompletedSurface = .summary
     @State private var isShowingHistory = false
     @FocusState private var focusedField: FocusedField?
-    private let transcriptBottomID = "transcript-bottom"
 
     init(
         profileStore: UserProfileStore,
@@ -337,62 +328,22 @@ struct ClassroomWorkspaceView: View {
                 case .summary:
                     SessionSummaryView(summary: model.summary)
                 case .transcript:
-                    transcriptScrollView
+                    TranscriptListView(
+                        transcript: model.transcript,
+                        model: model,
+                        followsLatest: model.isActive,
+                        showsTranslation: showsLiveTranslation
+                    )
                 }
             }
         } else {
-            transcriptScrollView
+            TranscriptListView(
+                transcript: model.transcript,
+                model: model,
+                followsLatest: model.isActive,
+                showsTranslation: showsLiveTranslation
+            )
         }
-    }
-
-    private var transcriptScrollView: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if model.snapshot.finalSegments.isEmpty,
-                       model.snapshot.provisionalSegment == nil {
-                        ContentUnavailableView(
-                            "等待课堂字幕",
-                            systemImage: "captions.bubble",
-                            description: Text("可直接开始，课程名称用于增强术语识别")
-                        )
-                        .frame(maxWidth: .infinity, minHeight: 360)
-                    }
-
-                    ForEach(model.snapshot.finalSegments) { segment in
-                        SubtitleRow(
-                            segment: segment,
-                            isCurrent: segment.id == model.snapshot.finalSegments.last?.id,
-                            showsTranslation: showsLiveTranslation,
-                            model: model
-                        )
-                        .id(segment.id)
-                    }
-
-                    if let provisional = model.snapshot.provisionalSegment {
-                        ProvisionalSubtitleRow(
-                            segment: provisional,
-                            showsTranslation: showsLiveTranslation
-                        )
-                            .id("provisional")
-                    }
-
-                    Color.clear
-                        .frame(height: 1)
-                        .id(transcriptBottomID)
-                }
-                .padding(.horizontal, 32)
-                .padding(.vertical, 20)
-            }
-            .onChange(of: transcriptScrollKey) {
-                guard model.isActive else { return }
-                Task { @MainActor in
-                    await Task.yield()
-                    proxy.scrollTo(transcriptBottomID, anchor: .bottom)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var markerBar: some View {
@@ -469,20 +420,6 @@ struct ClassroomWorkspaceView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
         .background(Color(nsColor: .controlBackgroundColor))
-    }
-
-    private var transcriptScrollKey: TranscriptScrollKey {
-        let latest = model.snapshot.finalSegments.last
-        let provisional = model.snapshot.provisionalSegment
-        return TranscriptScrollKey(
-            finalCount: model.snapshot.finalSegments.count,
-            latestSourceLength: latest?.sourceText.count ?? 0,
-            latestTranslationLength: showsLiveTranslation
-                ? latest?.translatedText?.count ?? 0
-                : 0,
-            provisionalID: provisional?.id,
-            provisionalLength: provisional?.sourceText.count ?? 0
-        )
     }
 
     private var statusIcon: String {
@@ -688,6 +625,86 @@ private struct TranslationStatusLabel: View {
     private var failureMessage: String? {
         guard case let .failed(message) = engine.state else { return nil }
         return message
+    }
+}
+
+private struct TranscriptListView: View {
+    private struct ScrollKey: Equatable {
+        var finalCount: Int
+        var latestSourceLength: Int
+        var latestTranslationLength: Int
+        var provisionalID: UUID?
+        var provisionalLength: Int
+    }
+
+    @ObservedObject var transcript: LiveTranscript
+    let model: AppModel
+    let followsLatest: Bool
+    let showsTranslation: Bool
+    private let bottomID = "transcript-bottom"
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if transcript.snapshot.finalSegments.isEmpty,
+                       transcript.snapshot.provisionalSegment == nil {
+                        ContentUnavailableView(
+                            "等待课堂字幕",
+                            systemImage: "captions.bubble",
+                            description: Text("可直接开始，课程名称用于增强术语识别")
+                        )
+                        .frame(maxWidth: .infinity, minHeight: 360)
+                    }
+
+                    ForEach(transcript.snapshot.finalSegments) { segment in
+                        SubtitleRow(
+                            segment: segment,
+                            isCurrent: segment.id == transcript.snapshot.finalSegments.last?.id,
+                            showsTranslation: showsTranslation,
+                            model: model
+                        )
+                        .id(segment.id)
+                    }
+
+                    if let provisional = transcript.snapshot.provisionalSegment {
+                        ProvisionalSubtitleRow(
+                            segment: provisional,
+                            showsTranslation: showsTranslation
+                        )
+                            .id("provisional")
+                    }
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id(bottomID)
+                }
+                .padding(.horizontal, 32)
+                .padding(.vertical, 20)
+            }
+            .onChange(of: scrollKey) {
+                guard followsLatest else { return }
+                Task { @MainActor in
+                    await Task.yield()
+                    proxy.scrollTo(bottomID, anchor: .bottom)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var scrollKey: ScrollKey {
+        let latest = transcript.snapshot.finalSegments.last
+        let provisional = transcript.snapshot.provisionalSegment
+        return ScrollKey(
+            finalCount: transcript.snapshot.finalSegments.count,
+            latestSourceLength: latest?.sourceText.count ?? 0,
+            latestTranslationLength: showsTranslation
+                ? latest?.translatedText?.count ?? 0
+                : 0,
+            provisionalID: provisional?.id,
+            provisionalLength: provisional?.sourceText.count ?? 0
+        )
     }
 }
 

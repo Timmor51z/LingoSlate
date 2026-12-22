@@ -35,6 +35,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(occlusionStateDidChange(_:)),
+            name: NSApplication.didChangeOcclusionStateNotification,
+            object: nil
+        )
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(
             self,
@@ -65,6 +71,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    @objc private func occlusionStateDidChange(_ notification: Notification) {
+        model.setDisplayVisible(NSApplication.shared.occlusionState.contains(.visible))
     }
 
     @objc private func workspaceWillSleep(_ notification: Notification) {

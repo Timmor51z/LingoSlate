@@ -34,7 +34,8 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         string: "wss://stt-rt.soniox.com/transcribe-websocket"
     )!
     fileprivate static let sampleRate = 16_000.0
-    private static let audioBatchSampleCount = 1_600
+    /// 60 ms: every batch waits to fill up, so its length adds to the caption delay.
+    private static let audioBatchSampleCount = 960
     private static let audioQueueCapacity = 1_024
     private static let replayCapacitySeconds = 30.0
     private static let connectionTimeout = Duration.seconds(10)
