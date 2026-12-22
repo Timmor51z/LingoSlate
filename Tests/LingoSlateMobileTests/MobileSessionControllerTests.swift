@@ -18,7 +18,12 @@ final class MobileSessionControllerTests: XCTestCase {
         )
 
         await controller.start(courseName: "Cloud Computing")
-        try await Task.sleep(for: .milliseconds(100))
+        // Captions refresh every 200 ms, so wait for the caption instead of a fixed time.
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(3))
+        while controller.snapshot.finalSegments.isEmpty, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
 
         let configuration = await recognition.configuration
         XCTAssertEqual(configuration?.translationTargetLanguage, "zh")
