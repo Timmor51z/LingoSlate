@@ -35,6 +35,7 @@ public struct TranscriptTermNormalizer: Sendable {
 
     private let terms: [PreferredTerm]
     private let contextualAliases: [ContextualAlias]
+    private let allowsFuzzyMatching: Bool
 
     public init(course: Course) {
         self.init(
@@ -43,7 +44,13 @@ public struct TranscriptTermNormalizer: Sendable {
         )
     }
 
-    public init(course: Course, approvedTerms: [GlossaryTerm]) {
+    /// Pass `allowsFuzzyMatching: false` when the recognizer already received the terms:
+    /// guessing again would change the source text but not its finished translation.
+    public init(
+        course: Course,
+        approvedTerms: [GlossaryTerm],
+        allowsFuzzyMatching: Bool = true
+    ) {
         let preferred = (course.recognitionTerms ?? []).flatMap { term in
             [(canonical: term, match: term, minimumSimilarity: 0.84)]
                 + Self.exactCourseAliases(for: term).map {
@@ -65,7 +72,8 @@ public struct TranscriptTermNormalizer: Sendable {
                 course: course,
                 enabledTerms: (course.recognitionTerms ?? [])
                     + approvedTerms.filter(\.isApproved).map(\.source)
-            )
+            ),
+            allowsFuzzyMatching: allowsFuzzyMatching
         )
     }
 
@@ -83,7 +91,8 @@ public struct TranscriptTermNormalizer: Sendable {
 
     private init(
         weightedTerms: [(canonical: String, match: String, minimumSimilarity: Double)],
-        contextualAliases: [ContextualAlias] = []
+        contextualAliases: [ContextualAlias] = [],
+        allowsFuzzyMatching: Bool = true
     ) {
         var seen: Set<String> = []
         var prepared: [PreferredTerm] = []
@@ -112,6 +121,7 @@ public struct TranscriptTermNormalizer: Sendable {
             lhs.normalized.count > rhs.normalized.count
         }
         self.contextualAliases = contextualAliases
+        self.allowsFuzzyMatching = allowsFuzzyMatching
     }
 
     public func normalize(_ text: String) -> String {
@@ -201,7 +211,8 @@ public struct TranscriptTermNormalizer: Sendable {
                             || Self.isSpelledOut(candidateTokens) else { continue }
                     similarity = 1
                 } else {
-                    guard term.allowsFuzzyMatching,
+                    guard allowsFuzzyMatching,
+                          term.allowsFuzzyMatching,
                           !Self.differsOnlyByPlural(
                               normalizedCandidate,
                               term.normalized

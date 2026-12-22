@@ -37,6 +37,17 @@ final class TranscriptCorrectionStore {
         }
     }
 
+    func recognitionHints(for course: Course) -> [String] {
+        let key = contextKey(for: course)
+        return corrections.filter { $0.contextKey == key }.compactMap { correction in
+            TranscriptCorrectionLearner.learnablePhrase(
+                heard: correction.heard,
+                corrected: correction.corrected,
+                courseTerms: course.recognitionTerms ?? []
+            )?.term
+        }
+    }
+
     func record(heard: String, corrected: String, course: Course) {
         let heard = heard.trimmingCharacters(in: .whitespacesAndNewlines)
         let corrected = corrected.trimmingCharacters(in: .whitespacesAndNewlines)

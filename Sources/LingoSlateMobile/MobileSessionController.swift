@@ -119,7 +119,8 @@ public final class MobileSessionController: ObservableObject {
             let pipeline = SubtitlePipeline(
                 course: course,
                 translationEngine: CloudTranslationOnlyEngine(),
-                approvedTerms: approvedTerms
+                approvedTerms: approvedTerms,
+                matchesTermsFuzzily: false
             )
             let document = SessionDocument(
                 id: startingSessionID,
@@ -151,7 +152,8 @@ public final class MobileSessionController: ObservableObject {
                 configuration: RecognitionConfiguration(
                     course: course,
                     approvedTerms: approvedTerms,
-                    translationTargetLanguage: "zh"
+                    translationTargetLanguage: "zh",
+                    organizationName: profile.schoolName
                 )
             )
             try ensureSessionIsCurrent(startingSessionID)

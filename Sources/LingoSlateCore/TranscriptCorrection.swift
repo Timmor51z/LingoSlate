@@ -43,11 +43,12 @@ public enum TranscriptCorrectionLearner {
         "september", "october", "november", "december",
     ]
 
+    /// `term` is the corrected wording alone, without the neighbouring words.
     public static func learnablePhrase(
         heard: String,
         corrected: String,
         courseTerms: [String] = []
-    ) -> (heard: String, corrected: String)? {
+    ) -> (heard: String, corrected: String, term: String)? {
         let heard = heard.trimmingCharacters(in: .whitespacesAndNewlines)
         let corrected = corrected.trimmingCharacters(in: .whitespacesAndNewlines)
         let heardWords = heard.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -59,7 +60,7 @@ public enum TranscriptCorrectionLearner {
         if (3...4).contains(heardWords.count),
            correctedWords.count <= 4,
            let last = heard.last, !".!?。！？".contains(last) {
-            return (heard, corrected)
+            return (heard, corrected, corrected)
         }
 
         let heardKeys = heardWords.map(comparisonKey)
@@ -91,7 +92,8 @@ public enum TranscriptCorrectionLearner {
         let trailing = min(1, suffix)
         return (
             phrase(heardWords[start..<(heardWords.count - suffix + trailing)]),
-            phrase(correctedWords[start..<(correctedWords.count - suffix + trailing)])
+            phrase(correctedWords[start..<(correctedWords.count - suffix + trailing)]),
+            phrase(changedCorrected[...])
         )
     }
 

@@ -35,7 +35,7 @@ System-audio and mixed-audio capture are visible as future options in the macOS 
 | --- | --- | --- | --- |
 | Energy-saving | Local Parakeet EOU 120M | Apple Translation | Model and language-pack downloads only |
 | High accuracy | Local Parakeet Unified 0.6B plus offline refinement | Apple Translation followed by TranslateGemma refinement | Model and language-pack downloads only |
-| Soniox | Soniox `stt-rt-v5` | Soniox English-to-Chinese translation | Live microphone audio and prepared course context are sent to Soniox |
+| Soniox | Soniox `stt-rt-v6` | Soniox English-to-Chinese translation | Live microphone audio and prepared course context are sent to Soniox |
 
 Local modes keep classroom audio, transcription, translation, summaries, and session files on the Mac after required models have been downloaded. Soniox mode keeps the recording and saved session locally but sends live audio and approved context to Soniox for processing.
 

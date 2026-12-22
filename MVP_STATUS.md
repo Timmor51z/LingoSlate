@@ -39,7 +39,7 @@
 - Persisted warmup diagnostics for ASR, quick translation, enhanced translation, generated terms, and actual recognition-engine reuse.
 - Conservative course-name typo repair plus academic, cloud, security, and software terminology preparation.
 - Apple Translation integration for on-device English-to-Simplified-Chinese subtitles.
-- Optional Soniox `stt-rt-v5` transcription and Chinese translation with a Keychain-backed API key,
+- Optional Soniox `stt-rt-v6` transcription and Chinese translation with a Keychain-backed API key,
   language identification, endpoint detection, and reviewed recognition/translation terminology.
 - Optional lecturer name and Indian English profile with course-scoped correction history.
 - Contextual TranslateGemma refinement for each completed three-segment live group and across the post-class transcript.

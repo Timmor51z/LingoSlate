@@ -122,7 +122,7 @@ private enum BenchmarkModel: String {
         case .nemotron1120:
             return FluidAudioStreamingProfile.nemotron1120ms.displayName
         case .soniox:
-            return "Soniox stt-rt-v5"
+            return "Soniox stt-rt-v6"
         }
     }
 

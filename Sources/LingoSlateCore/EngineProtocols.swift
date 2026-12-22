@@ -52,12 +52,17 @@ public struct RecognitionConfiguration: Sendable {
     public var language: String
     public var approvedTerms: [GlossaryTerm]
     public var translationTargetLanguage: String?
+    /// Words the user has corrected before; providers with custom vocabulary listen for them.
+    public var recognitionHints: [String]
+    public var organizationName: String?
 
     public init(
         course: Course,
         language: String = "en",
         approvedTerms: [GlossaryTerm] = [],
-        translationTargetLanguage: String? = nil
+        translationTargetLanguage: String? = nil,
+        recognitionHints: [String] = [],
+        organizationName: String? = nil
     ) {
         self.course = course
         self.language = language
@@ -65,6 +70,8 @@ public struct RecognitionConfiguration: Sendable {
         self.translationTargetLanguage = translationTargetLanguage?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .nilIfBlank
+        self.recognitionHints = recognitionHints
+        self.organizationName = organizationName?.nilIfBlank
     }
 }
 

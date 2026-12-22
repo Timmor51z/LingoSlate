@@ -27,6 +27,7 @@ public actor SubtitlePipeline {
         translationEngine: any TranslationEngine,
         approvedTerms: [GlossaryTerm] = [],
         recognitionCorrections: [GlossaryTerm] = [],
+        matchesTermsFuzzily: Bool = true,
         recentContextLimit: Int = 4,
         maximumPendingTranslations: Int = 12
     ) {
@@ -37,7 +38,8 @@ public actor SubtitlePipeline {
         self.maximumPendingTranslations = max(1, maximumPendingTranslations)
         self.termNormalizer = TranscriptTermNormalizer(
             course: course,
-            approvedTerms: self.approvedTerms
+            approvedTerms: self.approvedTerms,
+            allowsFuzzyMatching: matchesTermsFuzzily
         )
         // User corrections are applied literally. Feeding them to the fuzzy term matcher
         // would rewrite later sentences that merely look similar.

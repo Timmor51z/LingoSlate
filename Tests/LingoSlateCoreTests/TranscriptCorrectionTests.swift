@@ -46,6 +46,21 @@ final class TranscriptCorrectionTests: XCTestCase {
 
         XCTAssertEqual(phrase?.heard, "compare eyes and")
         XCTAssertEqual(phrase?.corrected, "compare IaaS and")
+        XCTAssertEqual(phrase?.term, "IaaS")
+    }
+
+    func testSimilarWordsAreKeptWhenFuzzyMatchingIsOff() {
+        let course = Course(name: "", recognitionTerms: ["Composable", "EC2"])
+        let fuzzy = TranscriptTermNormalizer(course: course, approvedTerms: [])
+        let exact = TranscriptTermNormalizer(
+            course: course,
+            approvedTerms: [],
+            allowsFuzzyMatching: false
+        )
+
+        XCTAssertEqual(fuzzy.normalize("a composeable view"), "a Composable view")
+        XCTAssertEqual(exact.normalize("a composeable view"), "a composeable view")
+        XCTAssertEqual(exact.normalize("a composable E C 2 view"), "a Composable EC2 view")
     }
 
     func testInterruptedRawRecordingIsEncodedOnRecovery() throws {

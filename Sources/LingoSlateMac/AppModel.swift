@@ -339,7 +339,15 @@ final class AppModel: ObservableObject {
             course: course,
             translationEngine: sessionTranslationEngine,
             approvedTerms: approvedTerms,
-            recognitionCorrections: correctionStore.approvedTerms(for: course)
+            recognitionCorrections: correctionStore.approvedTerms(for: course),
+            matchesTermsFuzzily: processingMode != .soniox
+        )
+        let recognitionConfiguration = RecognitionConfiguration(
+            course: course,
+            approvedTerms: approvedTerms,
+            translationTargetLanguage: processingMode == .soniox ? "zh" : nil,
+            recognitionHints: correctionStore.recognitionHints(for: course),
+            organizationName: profileStore.profile.schoolName
         )
         if processingMode != .soniox {
             translationEngine.activate(retryIfFailed: true)
@@ -517,15 +525,7 @@ final class AppModel: ObservableObject {
                         ? "正在加载高精度模型（首次约 595 MB）"
                         : "正在加载省电模型（首次约 120 MB）"
                 }
-                try await engine.start(
-                    configuration: RecognitionConfiguration(
-                        course: course,
-                        approvedTerms: approvedTerms,
-                        translationTargetLanguage: self.processingMode == .soniox
-                            ? "zh"
-                            : nil
-                    )
-                )
+                try await engine.start(configuration: recognitionConfiguration)
                 try Task.checkCancellation()
                 try await capture.start()
                 try Task.checkCancellation()

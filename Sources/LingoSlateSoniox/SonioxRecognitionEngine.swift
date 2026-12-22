@@ -5,6 +5,7 @@ public enum SonioxRecognitionError: LocalizedError, Sendable {
     case missingAPIKey
     case notStarted
     case invalidSampleRate(Double)
+    case unauthorized
     case server(String)
 
     public var errorDescription: String? {
@@ -15,6 +16,8 @@ public enum SonioxRecognitionError: LocalizedError, Sendable {
             return "Soniox 转写尚未启动"
         case let .invalidSampleRate(sampleRate):
             return "Soniox 需要 16 kHz 音频，当前为 \(Int(sampleRate)) Hz"
+        case .unauthorized:
+            return "Soniox 拒绝了 API Key，请在设置中检查"
         case let .server(message):
             return "Soniox 转写失败：\(message)"
         }
@@ -278,12 +281,12 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         let apiKey = try await apiKeyProvider()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !apiKey.isEmpty else { throw SonioxRecognitionError.missingAPIKey }
-        let request = try SonioxStartRequestBuilder.make(
-            apiKey: apiKey,
-            configuration: configuration
-        )
+        let startRequest = try SonioxStartRequestBuilder.make(configuration: configuration)
 
-        let socket = session.webSocketTask(with: Self.endpointURL)
+        // Soniox refuses keys sent in the start request from 15 January 2027.
+        var request = URLRequest(url: Self.endpointURL)
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        let socket = session.webSocketTask(with: request)
         socket.resume()
         let timeout = Task {
             try await Task.sleep(for: Self.connectionTimeout)
@@ -291,10 +294,14 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         }
         defer { timeout.cancel() }
         do {
-            try await socket.send(.string(String(decoding: request, as: UTF8.self)))
+            try await socket.send(.string(String(decoding: startRequest, as: UTF8.self)))
             return socket
         } catch {
             socket.cancel(with: .goingAway, reason: nil)
+            if let status = (socket.response as? HTTPURLResponse)?.statusCode,
+               let rejection = SonioxReconnectPolicy.permanentRejection(status: status) {
+                throw rejection
+            }
             throw error
         }
     }
@@ -465,6 +472,8 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
                 newSocket = try await openSocket()
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let error as SonioxRecognitionError {
+                throw error
             } catch {
                 try Task.checkCancellation()
                 continue
@@ -601,10 +610,23 @@ enum SonioxReconnectPolicy {
     static func shouldReconnect(errorType: String) -> Bool {
         switch errorType {
         case "service_unavailable", "request_timeout", "internal_error",
-             "max_duration_reached", "limit_exceeded":
+             "max_duration_reached", "limit_exceeded",
+             "max_concurrent_connections_reached":
             return true
         default:
             return false
+        }
+    }
+
+    /// Statuses that retrying cannot fix, when the connection is refused before it opens.
+    static func permanentRejection(status: Int) -> SonioxRecognitionError? {
+        switch status {
+        case 401, 403:
+            return .unauthorized
+        case 402:
+            return .server("账户余额不足")
+        default:
+            return nil
         }
     }
 
@@ -613,15 +635,52 @@ enum SonioxReconnectPolicy {
     }
 }
 
+enum SonioxModel {
+    static let realtime = "stt-rt-v6"
+    static let recording = "stt-async-v6"
+}
+
 enum SonioxStartRequestBuilder {
-    static func make(
-        apiKey: String,
-        configuration: RecognitionConfiguration
-    ) throws -> Data {
+    static func make(configuration: RecognitionConfiguration) throws -> Data {
+        // Soniox's default endpoint timing is the most accurate, and words are shown before
+        // the endpoint anyway, so waiting longer does not delay the captions.
+        var request: [String: Any] = [
+            "model": SonioxModel.realtime,
+            "audio_format": "pcm_s16le",
+            "sample_rate": Int(SonioxRecognitionEngine.sampleRate),
+            "num_channels": 1,
+            "enable_speaker_diarization": true,
+            "enable_endpoint_detection": true,
+        ]
+        request.merge(sharedOptions(configuration: configuration)) { _, new in new }
+        return try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+    }
+
+    /// Options that live and recorded audio have in common.
+    static func sharedOptions(configuration: RecognitionConfiguration) -> [String: Any] {
+        var options: [String: Any] = [
+            "language_hints": ["en", "zh"],
+            "language_hints_strict": true,
+            "enable_language_identification": true,
+            "client_reference_id": "lingoslate",
+        ]
+        if let targetLanguage = configuration.translationTargetLanguage {
+            options["translation"] = [
+                "type": "one_way",
+                "target_language": targetLanguage,
+            ]
+        }
+        let context = makeContext(for: configuration)
+        if !context.isEmpty { options["context"] = context }
+        return options
+    }
+
+    private static func makeContext(for configuration: RecognitionConfiguration) -> [String: Any] {
         var terms: [String] = []
         var seen: Set<String> = []
-        for term in (configuration.course.recognitionTerms ?? [])
-            + configuration.approvedTerms.flatMap({ [$0.source] + $0.aliases }) {
+        let courseTerms = configuration.course.recognitionTerms ?? []
+        let glossaryTerms = configuration.approvedTerms.flatMap { [$0.source] + $0.aliases }
+        for term in configuration.recognitionHints + courseTerms + glossaryTerms {
             guard let term = recognitionHint(
                 for: term.trimmingCharacters(in: .whitespacesAndNewlines)
             ) else { continue }
@@ -638,7 +697,8 @@ enum SonioxStartRequestBuilder {
         append("course", configuration.course.name)
         append("course_code", configuration.course.code)
         append("domain", configuration.course.domain)
-        append("description", configuration.course.roughDescription)
+        append("topic", configuration.course.roughDescription)
+        append("organization", configuration.organizationName)
         append("lecturer", configuration.course.lecturerNames.joined(separator: ", "))
         append("lecturer_accent", configuration.course.lecturerAccent?.displayName)
 
@@ -668,30 +728,7 @@ enum SonioxStartRequestBuilder {
             }
         }
 
-        var request: [String: Any] = [
-            "api_key": apiKey,
-            "model": "stt-rt-v5",
-            "audio_format": "pcm_s16le",
-            "sample_rate": Int(SonioxRecognitionEngine.sampleRate),
-            "num_channels": 1,
-            "language_hints": ["en", "zh"],
-            "language_hints_strict": true,
-            "enable_language_identification": true,
-            "enable_speaker_diarization": true,
-            "enable_endpoint_detection": true,
-            "endpoint_latency_adjustment_level": 1,
-            "endpoint_sensitivity": 0.0,
-            "max_endpoint_delay_ms": 1_000,
-            "client_reference_id": "lingoslate",
-        ]
-        if let targetLanguage = configuration.translationTargetLanguage {
-            request["translation"] = [
-                "type": "one_way",
-                "target_language": targetLanguage,
-            ]
-        }
-        if !context.isEmpty { request["context"] = context }
-        return try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+        return context
     }
 
     private static func recognitionHint(for term: String) -> String? {
@@ -788,8 +825,8 @@ struct SonioxToken: Decodable, Equatable {
 }
 
 enum SonioxAssembledEvent: Equatable {
-    static let provider = "soniox-stt-rt-v5"
-    static let translationProvider = "soniox-translation-stt-rt-v5"
+    static let provider = "soniox-\(SonioxModel.realtime)"
+    static let translationProvider = "soniox-translation-\(SonioxModel.realtime)"
 
     case provisional(
         id: UUID,
