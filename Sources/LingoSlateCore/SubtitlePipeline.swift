@@ -368,6 +368,40 @@ public actor SubtitlePipeline {
         )
     }
 
+    /// Replaces the live captions with a transcript that is already translated. Returns false
+    /// and changes nothing when it is empty or would discard the user's corrections.
+    public func replaceFinalTranscript(withTranslated results: [BilingualRecognitionResult]) -> Bool {
+        let replacements = results.compactMap { result -> TranscriptSegment? in
+            let sourceText = normalizeSourceText(result.sourceText)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sourceText.isEmpty else { return nil }
+            let translatedText = result.translatedText?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .nilIfBlank
+            var segment = TranscriptSegment(
+                id: result.id,
+                startTime: result.startTime,
+                endTime: result.endTime,
+                sourceText: sourceText,
+                translatedText: translatedText,
+                speaker: result.speaker,
+                state: translatedText == nil ? .final : .translated,
+                provider: result.recognitionProvider,
+                translationProvider: translatedText == nil ? nil : result.translationProvider,
+                sourceLanguage: result.sourceLanguage
+            )
+            markTranslationEligibility(&segment)
+            return segment
+        }
+        guard !replacements.isEmpty,
+              !finalSegments.contains(where: \.isUserCorrected) else { return false }
+        cancelPendingTranslations()
+        finalSegments = replacements.sorted { $0.startTime < $1.startTime }
+        provisionalSegment = nil
+        publish()
+        return true
+    }
+
     private func replaceFinalTranscript(
         with replacements: [TranscriptSegment],
         progress: (@Sendable (_ completed: Int, _ total: Int) -> Void)?

@@ -24,6 +24,8 @@ final class AppModel: ObservableObject {
     @Published var lecturerName = ""
     @Published var lecturerAccent: LecturerAccentProfile? = nil
     @Published var courseTermsText = ""
+    /// What today's class is about; only this session uses it.
+    @Published var courseTopic = ""
     @Published var sessionKind: SessionKind = .lecture
     @Published var processingMode: ProcessingMode = .local {
         didSet {
@@ -86,6 +88,7 @@ final class AppModel: ObservableObject {
     private let settingsDefaults: UserDefaults
     private let recognitionEngineFactory: (LocalRecognitionProfile) -> any SpeechRecognitionEngine
     private let sonioxRecognitionFactory: (String) -> any SpeechRecognitionEngine
+    private let recordingTranscriberFactory: (String) -> any RecordingTranscriptionEngine
     private let audioCaptureFactory: (String?) -> any AudioCaptureEngine
     private let correctionStore: TranscriptCorrectionStore
     private let summaryEngine = DeterministicSummaryEngine()
@@ -93,6 +96,7 @@ final class AppModel: ObservableObject {
     private let refinementTranslationEngine = TranslateGemmaTranslationEngine()
 
     private var pipeline: SubtitlePipeline?
+    private var recognitionConfiguration: RecognitionConfiguration?
     private var recognitionEngine: (any SpeechRecognitionEngine)?
     private var audioCapture: (any AudioCaptureEngine)?
     private var currentDocument: SessionDocument?
@@ -124,6 +128,7 @@ final class AppModel: ObservableObject {
     private var microphoneTestURL: URL?
 
     private static let selectedInputDeviceKey = "lingoslate.selected-input-device.v1"
+    static let retranscribesWithSonioxKey = "lingoslate.soniox-retranscribe.v1"
     private static let processingModeKey = "lingoslate.processing-mode.v1"
     private static let snapshotRefreshInterval = Duration.milliseconds(100)
     private static let levelRefreshInterval: TimeInterval = 0.25
@@ -168,6 +173,9 @@ final class AppModel: ObservableObject {
         sonioxRecognitionFactory: @escaping (String) -> any SpeechRecognitionEngine = {
             SonioxRecognitionEngine(apiKey: $0)
         },
+        recordingTranscriberFactory: @escaping (String) -> any RecordingTranscriptionEngine = {
+            SonioxRecordingTranscriber(apiKey: $0)
+        },
         audioCaptureFactory: @escaping (String?) -> any AudioCaptureEngine = {
             MicrophoneAudioCapture(deviceUID: $0)
         }
@@ -181,6 +189,7 @@ final class AppModel: ObservableObject {
         self.postClassAudioBuffer = postClassAudioBuffer
         self.recognitionEngineFactory = recognitionEngineFactory
         self.sonioxRecognitionFactory = sonioxRecognitionFactory
+        self.recordingTranscriberFactory = recordingTranscriberFactory
         self.audioCaptureFactory = audioCaptureFactory
         let devices = MicrophoneDeviceCatalog.availableInputDevices()
         availableInputDevices = devices
@@ -348,6 +357,7 @@ final class AppModel: ObservableObject {
 
         let course = Course(
             name: courseName,
+            roughDescription: courseTopic.trimmingCharacters(in: .whitespacesAndNewlines),
             lecturerNames: lecturerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? []
                 : [lecturerName],
@@ -414,6 +424,7 @@ final class AppModel: ObservableObject {
         let audioBuffer = postClassAudioBuffer
 
         self.pipeline = pipeline
+        self.recognitionConfiguration = recognitionConfiguration
         recognitionEngine = engine
         audioCapture = capture
         let document = SessionDocument(
@@ -977,6 +988,7 @@ final class AppModel: ObservableObject {
         warmupDiagnostics = nil
         warmupDiagnosticsSignature = nil
         markers = []
+        courseTopic = ""
         startedAt = nil
         inputLevelMeter.level = 0
         isInputLevelLow = false
@@ -1121,9 +1133,56 @@ final class AppModel: ObservableObject {
                     configuration: RecognitionConfiguration(course: course)
                 )
             }
+        } else if let audioURL = savedAudioURL,
+                  let recognitionConfiguration,
+                  shouldRetranscribeWithSoniox {
+            statusMessage = "正在用 Soniox 重新转写录音，可点“跳过优化”"
+            postClassTask?.cancel()
+            postClassTask = Task { [weak self] in
+                await self?.retranscribe(
+                    audioURL,
+                    pipeline: pipeline,
+                    configuration: recognitionConfiguration
+                )
+            }
         } else {
             await completeSession()
         }
+    }
+
+    /// Off unless the user enabled it, because it uploads the recording and costs extra.
+    private var shouldRetranscribeWithSoniox: Bool {
+        currentDocument?.configuration.processingMode == .soniox
+            && settingsDefaults.bool(forKey: Self.retranscribesWithSonioxKey)
+            && sonioxCredentialStore.hasAPIKey
+            // The new transcript would discard corrections, so do not pay for it.
+            && !snapshot.finalSegments.contains(where: \.isUserCorrected)
+    }
+
+    private func retranscribe(
+        _ audioURL: URL,
+        pipeline: SubtitlePipeline,
+        configuration: RecognitionConfiguration
+    ) async {
+        do {
+            let results = try await recordingTranscriberFactory(
+                sonioxCredentialStore.effectiveAPIKey
+            ).transcribe(fileURL: audioURL, configuration: configuration)
+            try Task.checkCancellation()
+            if await pipeline.replaceFinalTranscript(withTranslated: results) {
+                // The recording also covers what the live captions missed.
+                recognitionFailureMessage = nil
+                finalizationInterruption = nil
+            }
+        } catch {
+            if !Task.isCancelled {
+                let notice = "课后重新转写失败，已保留实时字幕（\(error.localizedDescription)）"
+                pendingCompletionNotice = pendingCompletionNotice.map { "\($0)；\(notice)" }
+                    ?? notice
+            }
+        }
+        await completeSession()
+        postClassTask = nil
     }
 
     private func receiveCaptureStarted(sampleRate: Double) async {
@@ -1258,17 +1317,16 @@ final class AppModel: ObservableObject {
                     }
                 }
 
-                if !Task.isCancelled {
-                    statusMessage = "正在生成课后摘要"
-                    isSummarizing = true
-                    do {
-                        let generatedSummary = try await summaryEngine.summarize(document)
-                        document.summary = generatedSummary
-                        summary = generatedSummary
-                    } catch {
-                        document.summary = nil
-                        summary = nil
-                    }
+                // Instant, so it is still worth doing after the user skips the optimization.
+                statusMessage = "正在生成课后摘要"
+                isSummarizing = true
+                do {
+                    let generatedSummary = try await summaryEngine.summarize(document)
+                    document.summary = generatedSummary
+                    summary = generatedSummary
+                } catch {
+                    document.summary = nil
+                    summary = nil
                 }
                 isSummarizing = false
                 await checkpointTask?.value

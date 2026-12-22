@@ -154,6 +154,14 @@ public protocol SpeechRecognitionEngine: Sendable {
     func finalize() async throws
 }
 
+/// Transcribes a finished recording in one go.
+public protocol RecordingTranscriptionEngine: Sendable {
+    func transcribe(
+        fileURL: URL,
+        configuration: RecognitionConfiguration
+    ) async throws -> [BilingualRecognitionResult]
+}
+
 public enum TranslationPhase: Equatable, Sendable {
     case live
     case contextualLive

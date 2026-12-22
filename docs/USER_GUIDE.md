@@ -85,6 +85,8 @@ Select **Stop** once. LingoSlate first closes recording and live recognition, sa
 
 High-accuracy mode can take longer because it may replay the saved audio and refine translations. Keep the app open until it reports completion, or use the available skip action when you need the live transcript immediately.
 
+In Soniox mode you can turn on **下课后重新转写录音** in profile settings. After each class LingoSlate uploads the recording to Soniox's recorded-audio model, replaces the live captions with the result, and deletes the upload. This costs extra, covers gaps from network outages, and is skipped for sessions whose captions you corrected by hand.
+
 Closing a MacBook for ten minutes during an active session triggers automatic session finalization. A shorter sleep keeps the session active when capture can resume safely.
 
 ## 5. Review and Export on macOS
@@ -142,7 +144,8 @@ Open **History** to review, play, share, or delete saved mobile sessions.
 
 ### Soniox mode
 
-- Live microphone audio is sent to Soniox.
+- Live microphone audio, your school name, and the course details you enter are sent to Soniox.
+- The saved recording is uploaded only if you turn on transcription after class.
 - Prepared course context and approved terminology may be sent with the stream.
 - The local app stores the recording, transcript, and summary.
 - Consult Soniox terms and privacy information before use.
@@ -185,6 +188,6 @@ Quitting during a class saves it first, which can take up to a minute. After a c
 
 ### Disk usage is growing
 
-During a class the recording is stored uncompressed, about 115 MB per hour (16 kHz mono). It is converted to a much smaller M4A when the class ends.
+During a class the recording is stored uncompressed, about 350 MB per hour with a 48 kHz microphone. It is converted to a much smaller M4A when the class ends.
 
 Recordings use approximately 22 MB per hour, while optional models use several gigabytes. Export sessions you need, delete sessions from History, and remove model caches only when you are prepared to download them again.

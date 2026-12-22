@@ -81,6 +81,15 @@ struct ClassroomWorkspaceView: View {
             Divider()
                 .frame(height: 20)
 
+            TextField("本节主题（可选）", text: $model.courseTopic)
+                .textFieldStyle(.plain)
+                .frame(width: 130)
+                .disabled(model.isActive || model.isWarmingUp)
+                .help("帮助 Soniox 识别专业词汇，例如 IAM and access control")
+
+            Divider()
+                .frame(height: 20)
+
             TextField("讲师（可选）", text: $model.lecturerName)
                 .textFieldStyle(.plain)
                 .focused($focusedField, equals: .lecturerName)

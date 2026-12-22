@@ -28,6 +28,7 @@ public enum SessionAudioBufferError: LocalizedError {
 /// loses everything if the app quits or crashes. Raw samples stay readable at every point.
 public actor SessionAudioBuffer {
     private static let writeChunkSize = 8_192
+    private static let replaySampleRate = 16_000.0
     private static let replayChunkSize = 16_000
     private static let rawFileExtension = "pcm"
     private static let encodingFilePrefix = "encoding-"
@@ -183,7 +184,7 @@ public actor SessionAudioBuffer {
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: sampleRate,
                 AVNumberOfChannelsKey: 1,
-                AVEncoderBitRateKey: 48_000,
+                AVEncoderBitRateKey: sampleRate > 24_000 ? 64_000 : 48_000,
             ],
             commonFormat: .pcmFormatFloat32,
             interleaved: false
@@ -298,42 +299,46 @@ public actor SessionAudioBuffer {
             throw SessionAudioBufferError.noAudio
         }
         let file = try AVAudioFile(forReading: url)
-        let format = file.processingFormat
-        guard format.channelCount == 1,
-              let buffer = AVAudioPCMBuffer(
-                  pcmFormat: format,
-                  frameCapacity: AVAudioFrameCount(Self.replayChunkSize)
-              ) else {
+        // Recordings keep the microphone's sample rate, but recognition needs 16 kHz. One
+        // converter for the whole file avoids gaps between chunks.
+        guard file.processingFormat.channelCount == 1,
+              let format = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: Self.replaySampleRate,
+                  channels: 1,
+                  interleaved: false
+              ),
+              let converter = AVAudioConverter(from: file.processingFormat, to: format) else {
             throw SessionAudioBufferError.cannotCreateBuffer
         }
+        let source = ReplaySource(file: file, chunkSize: AVAudioFrameCount(Self.replayChunkSize))
 
         var emittedSampleCount: Int64 = 0
-        while file.framePosition < file.length {
+        while true {
             try Task.checkCancellation()
-            buffer.frameLength = 0
-            let remainingFrameCount = file.length - file.framePosition
-            let requestedFrameCount = min(
-                AVAudioFramePosition(Self.replayChunkSize),
-                remainingFrameCount
-            )
-            try file.read(
-                into: buffer,
-                frameCount: AVAudioFrameCount(requestedFrameCount)
-            )
-            let frameLength = Int(buffer.frameLength)
-            guard frameLength > 0 else { break }
-            guard let channel = buffer.floatChannelData?[0] else {
+            guard let buffer = AVAudioPCMBuffer(
+                pcmFormat: format,
+                frameCapacity: AVAudioFrameCount(Self.replayChunkSize)
+            ) else {
                 throw SessionAudioBufferError.cannotCreateBuffer
             }
-            let samples = Array(UnsafeBufferPointer(start: channel, count: frameLength))
-            try await engine.accept(
-                AudioFrame(
-                    samples: samples,
-                    sampleRate: format.sampleRate,
-                    capturedAt: Double(emittedSampleCount) / format.sampleRate
+            var conversionError: NSError?
+            let status = converter.convert(to: buffer, error: &conversionError) { _, inputStatus in
+                source.next(inputStatus)
+            }
+            if let error = source.error ?? conversionError { throw error }
+            let frameLength = Int(buffer.frameLength)
+            if frameLength > 0, let channel = buffer.floatChannelData?[0] {
+                try await engine.accept(
+                    AudioFrame(
+                        samples: Array(UnsafeBufferPointer(start: channel, count: frameLength)),
+                        sampleRate: format.sampleRate,
+                        capturedAt: Double(emittedSampleCount) / format.sampleRate
+                    )
                 )
-            )
-            emittedSampleCount += Int64(frameLength)
+                emittedSampleCount += Int64(frameLength)
+            }
+            guard status == .haveData, frameLength > 0 else { break }
         }
     }
 
@@ -376,5 +381,41 @@ public actor SessionAudioBuffer {
         sampleRate = nil
         sampleCount = 0
         pendingSamples.removeAll(keepingCapacity: false)
+    }
+}
+
+/// Feeds a file to an audio converter piece by piece.
+private final class ReplaySource: @unchecked Sendable {
+    private let file: AVAudioFile
+    private let chunkSize: AVAudioFrameCount
+    private(set) var error: Error?
+
+    init(file: AVAudioFile, chunkSize: AVAudioFrameCount) {
+        self.file = file
+        self.chunkSize = chunkSize
+    }
+
+    func next(_ status: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? {
+        let remaining = file.length - file.framePosition
+        guard error == nil, remaining > 0,
+              let buffer = AVAudioPCMBuffer(
+                  pcmFormat: file.processingFormat,
+                  frameCapacity: chunkSize
+              ) else {
+            status.pointee = .endOfStream
+            return nil
+        }
+        do {
+            let count = min(AVAudioFramePosition(chunkSize), remaining)
+            try file.read(into: buffer, frameCount: AVAudioFrameCount(count))
+        } catch {
+            self.error = error
+        }
+        guard error == nil, buffer.frameLength > 0 else {
+            status.pointee = .endOfStream
+            return nil
+        }
+        status.pointee = .haveData
+        return buffer
     }
 }

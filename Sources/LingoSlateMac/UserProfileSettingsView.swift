@@ -4,6 +4,7 @@ import SwiftUI
 struct UserProfileSettingsView: View {
     @ObservedObject var profileStore: UserProfileStore
     @ObservedObject var sonioxCredentialStore: SonioxCredentialStore
+    @AppStorage(AppModel.retranscribesWithSonioxKey) private var retranscribesWithSoniox = false
     @State private var sonioxAPIKey = ""
 
     private let regions = RegionOption.all
@@ -47,6 +48,11 @@ struct UserProfileSettingsView: View {
                     }
                 }
 
+                Toggle("下课后重新转写录音", isOn: $retranscribesWithSoniox)
+                Text("录音会上传到 Soniox，处理完即删除。字幕更准确，并补上断网时缺少的部分，另外收费。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 if let errorMessage = sonioxCredentialStore.errorMessage {
                     Text(errorMessage)
                         .foregroundStyle(.red)
@@ -54,12 +60,12 @@ struct UserProfileSettingsView: View {
             }
 
             Section {
-                Label("资料仅保存在本机", systemImage: "lock.fill")
+                Label("以上资料保存在本机；Soniox 模式会把学校名和音频发给 Soniox", systemImage: "lock.fill")
                     .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .frame(minWidth: 420, idealWidth: 460, minHeight: 320, idealHeight: 360)
+        .frame(minWidth: 420, idealWidth: 460, minHeight: 380, idealHeight: 460)
     }
 }
 

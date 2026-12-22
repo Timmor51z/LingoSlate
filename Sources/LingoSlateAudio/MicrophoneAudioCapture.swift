@@ -52,6 +52,7 @@ public enum MicrophoneCaptureError: LocalizedError, Sendable {
 
 public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
     private static let outputSampleRate = 16_000.0
+    private static let maximumRecordingSampleRate = 48_000.0
 
     public nonisolated let events: AsyncStream<AudioCaptureEvent>
     public nonisolated let recordingFrames: AsyncStream<AudioFrame>
@@ -65,6 +66,8 @@ public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
     private var isFinished = false
     private var isRestarting = false
     private var inputDeviceID: AudioDeviceID?
+    /// Set by the first device, because one recording has a single sample rate.
+    private var recordingSampleRate: Double?
     private let inputDeviceIsAvailable: @Sendable () -> Bool
     private let preferredDeviceUID: String?
     private var inputDeviceName: String?
@@ -165,9 +168,21 @@ public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
             throw MicrophoneCaptureError.invalidFormat
         }
 
+        let recordingSampleRate = self.recordingSampleRate
+            ?? min(inputFormat.sampleRate, Self.maximumRecordingSampleRate)
+        self.recordingSampleRate = recordingSampleRate
+        guard let recordingFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: recordingSampleRate,
+            channels: 1,
+            interleaved: false
+        ), let recordingConverter = AVAudioConverter(from: inputFormat, to: recordingFormat) else {
+            throw MicrophoneCaptureError.invalidFormat
+        }
+
         let tapState = TapState(
             converter: converter,
-            outputFormat: outputFormat,
+            recordingConverter: recordingConverter,
             continuation: continuation,
             recordingContinuation: recordingContinuation,
             counters: self.tapState?.diagnosticCounters ?? (0, 0, 0)
@@ -430,7 +445,7 @@ enum MicrophoneRouteChangePolicy {
 
 private final class TapState: @unchecked Sendable {
     private let converter: AVAudioConverter
-    private let outputFormat: AVAudioFormat
+    private let recordingConverter: AVAudioConverter
     private let continuation: AsyncStream<AudioCaptureEvent>.Continuation
     private let recordingContinuation: AsyncStream<AudioFrame>.Continuation
     private let diagnosticsLock = NSLock()
@@ -441,13 +456,13 @@ private final class TapState: @unchecked Sendable {
 
     init(
         converter: AVAudioConverter,
-        outputFormat: AVAudioFormat,
+        recordingConverter: AVAudioConverter,
         continuation: AsyncStream<AudioCaptureEvent>.Continuation,
         recordingContinuation: AsyncStream<AudioFrame>.Continuation,
         counters: (Int, Int, Int)
     ) {
         self.converter = converter
-        self.outputFormat = outputFormat
+        self.recordingConverter = recordingConverter
         self.continuation = continuation
         self.recordingContinuation = recordingContinuation
         recognitionDroppedFrameCount = counters.0
@@ -468,14 +483,47 @@ private final class TapState: @unchecked Sendable {
     }
 
     func consume(_ inputBuffer: AVAudioPCMBuffer) {
-        let ratio = outputFormat.sampleRate / inputBuffer.format.sampleRate
+        let recordingFrame: AudioFrame?
+        let frame: AudioFrame?
+        do {
+            // The recording keeps the microphone's quality; recognition needs 16 kHz.
+            recordingFrame = try convert(inputBuffer, with: recordingConverter)
+            frame = try convert(inputBuffer, with: converter)
+        } catch {
+            continuation.yield(.failed(message: error.localizedDescription))
+            return
+        }
+
+        if let recordingFrame, case .dropped = recordingContinuation.yield(recordingFrame) {
+            diagnosticsLock.withLock {
+                recordingDroppedFrameCount += 1
+            }
+        }
+        guard let frame else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastLevelEmissionTime >= 0.1 {
+            lastLevelEmissionTime = now
+            continuation.yield(.inputLevel(frame.normalizedLevel))
+        }
+        if case .dropped = continuation.yield(.frame(frame)) {
+            diagnosticsLock.withLock {
+                recognitionDroppedFrameCount += 1
+            }
+        }
+    }
+
+    private func convert(
+        _ inputBuffer: AVAudioPCMBuffer,
+        with converter: AVAudioConverter
+    ) throws -> AudioFrame? {
+        let format = converter.outputFormat
+        let ratio = format.sampleRate / inputBuffer.format.sampleRate
         let capacity = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 1
         guard let outputBuffer = AVAudioPCMBuffer(
-            pcmFormat: outputFormat,
+            pcmFormat: format,
             frameCapacity: capacity
         ) else {
-            continuation.yield(.failed(message: MicrophoneCaptureError.invalidFormat.localizedDescription))
-            return
+            throw MicrophoneCaptureError.invalidFormat
         }
 
         let inputProvider = ConverterInputProvider(buffer: inputBuffer)
@@ -483,41 +531,20 @@ private final class TapState: @unchecked Sendable {
         let status = converter.convert(to: outputBuffer, error: &conversionError) { _, inputStatus in
             inputProvider.next(inputStatus)
         }
-
         if status == .error {
-            let message = conversionError?.localizedDescription ?? "未知错误"
-            continuation.yield(
-                .failed(message: MicrophoneCaptureError.conversionFailed(message).localizedDescription)
+            throw MicrophoneCaptureError.conversionFailed(
+                conversionError?.localizedDescription ?? "未知错误"
             )
-            return
         }
-
         guard outputBuffer.frameLength > 0,
-              let channel = outputBuffer.floatChannelData?[0] else { return }
-
-        let samples = Array(
-            UnsafeBufferPointer(start: channel, count: Int(outputBuffer.frameLength))
-        )
-        let frame = AudioFrame(
-            samples: samples,
-            sampleRate: outputFormat.sampleRate,
+              let channel = outputBuffer.floatChannelData?[0] else { return nil }
+        return AudioFrame(
+            samples: Array(
+                UnsafeBufferPointer(start: channel, count: Int(outputBuffer.frameLength))
+            ),
+            sampleRate: format.sampleRate,
             capturedAt: ProcessInfo.processInfo.systemUptime
         )
-        let now = ProcessInfo.processInfo.systemUptime
-        if now - lastLevelEmissionTime >= 0.1 {
-            lastLevelEmissionTime = now
-            continuation.yield(.inputLevel(frame.normalizedLevel))
-        }
-        if case .dropped = recordingContinuation.yield(frame) {
-            diagnosticsLock.withLock {
-                recordingDroppedFrameCount += 1
-            }
-        }
-        if case .dropped = continuation.yield(.frame(frame)) {
-            diagnosticsLock.withLock {
-                recognitionDroppedFrameCount += 1
-            }
-        }
     }
 }
 

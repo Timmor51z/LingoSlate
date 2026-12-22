@@ -382,6 +382,50 @@ final class AppModelTests: XCTestCase {
     }
 
     @MainActor
+    func testRetranscriptionReplacesCaptionsOnlyWhenEnabled() async throws {
+        for isEnabled in [true, false] {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LingoSlateRetranscribe-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let suiteName = "LingoSlateRetranscribeDefaults-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            defaults.set(isEnabled, forKey: AppModel.retranscribesWithSonioxKey)
+            setenv("SONIOX_API_KEY", "test-key", 1)
+            defer { unsetenv("SONIOX_API_KEY") }
+            let capture = FailingTestAudioCapture()
+            let model = AppModel(
+                profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+                settingsDefaults: defaults,
+                sessionDirectoryURL: directory,
+                sonioxRecognitionFactory: { _ in CompletingTestRecognitionEngine() },
+                recordingTranscriberFactory: { _ in StubRecordingTranscriber() },
+                audioCaptureFactory: { _ in capture }
+            )
+
+            model.processingMode = .soniox
+            model.startSession()
+            try await waitUntil { model.lifecycleState == .running }
+            await capture.emit(
+                AudioFrame(
+                    samples: Array(repeating: 0.1, count: 16_000),
+                    sampleRate: 16_000,
+                    capturedAt: 0
+                )
+            )
+            model.stopSession()
+            try await waitUntil { model.lifecycleState == .completed }
+
+            let documents = try await SessionStore(directoryURL: directory).list()
+            let document = try XCTUnwrap(documents.first)
+            XCTAssertEqual(
+                document.segments.map(\.sourceText),
+                isEnabled ? ["From the recording."] : []
+            )
+        }
+    }
+
+    @MainActor
     func testProcessingModeIsRemembered() throws {
         let suiteName = "LingoSlateProcessingMode-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -441,6 +485,27 @@ private actor FailingTestRecognitionEngine: SpeechRecognitionEngine {
         guard !isFinished else { return }
         isFinished = true
         continuation.finish()
+    }
+}
+
+private struct StubRecordingTranscriber: RecordingTranscriptionEngine {
+    func transcribe(
+        fileURL: URL,
+        configuration: RecognitionConfiguration
+    ) async throws -> [BilingualRecognitionResult] {
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+        return [
+            BilingualRecognitionResult(
+                id: UUID(),
+                sourceText: "From the recording.",
+                translatedText: "来自录音。",
+                sourceLanguage: "en",
+                startTime: 0,
+                endTime: 1,
+                recognitionProvider: "test",
+                translationProvider: "test"
+            ),
+        ]
     }
 }
 

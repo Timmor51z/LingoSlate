@@ -875,18 +875,23 @@ enum SonioxAssembledEvent: Equatable {
 }
 
 struct SonioxUtteranceAssembler {
-    private static let softCommitMinimumDuration: TimeInterval = 12
     private static let softCommitFallbackDuration: TimeInterval = 30
 
     private let expectsTranslation: Bool
+    private let softCommitMinimumDuration: TimeInterval
     private var timeOffset: TimeInterval
     private var segmentID = UUID()
     private var finalSourceTokens: [SonioxToken] = []
     private var finalTranslationTokens: [SonioxToken] = []
     private var lastAudioTime: TimeInterval = 0
 
-    init(expectsTranslation: Bool = false, timeOffset: TimeInterval = 0) {
+    init(
+        expectsTranslation: Bool = false,
+        timeOffset: TimeInterval = 0,
+        softCommitMinimumDuration: TimeInterval = 12
+    ) {
         self.expectsTranslation = expectsTranslation
+        self.softCommitMinimumDuration = softCommitMinimumDuration
         self.timeOffset = max(0, timeOffset)
     }
 
@@ -1050,15 +1055,19 @@ struct SonioxUtteranceAssembler {
         guard let sourceText = joinedText(finalSourceTokens),
               hasSentenceTerminator(sourceText) else { return false }
         let times = timeRange(finalSourceTokens)
-        guard times.end - times.start >= Self.softCommitMinimumDuration else {
+        guard times.end - times.start >= softCommitMinimumDuration else {
             return false
         }
-        guard expectsTranslation else { return true }
+        // Speech that is already in the target language arrives without a translation.
+        guard expectsTranslation,
+              let translatableText = joinedText(
+                  finalSourceTokens.filter { $0.translationStatus != "none" }
+              ) else { return true }
         guard let translatedText = joinedText(finalTranslationTokens),
               hasSentenceTerminator(translatedText) else { return false }
         // Translation tokens trail the source. Committing while a sentence is still
         // untranslated would attach its translation to the next caption.
-        return sentenceCount(translatedText) >= sentenceCount(sourceText)
+        return sentenceCount(translatedText) >= sentenceCount(translatableText)
             || times.end - times.start >= Self.softCommitFallbackDuration
     }
 
