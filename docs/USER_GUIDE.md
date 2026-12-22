@@ -171,7 +171,7 @@ Open **History** to review, play, share, or delete saved mobile sessions.
 
 ### Soniox stops after a network interruption
 
-LingoSlate retries recoverable WebSocket failures and preserves finalized text. If it cannot reconnect, end the session so the saved recording and existing transcript can be finalized, then start a new session after the network is stable.
+LingoSlate keeps recording and keeps retrying until the network returns or you select **Stop**. After reconnecting it also transcribes roughly the last minute of audio it could not send; captions for a longer outage are missing, but the recording is complete. If Soniox rejects the connection, for example because the account has no credit, captions stop and the status bar says so while the recording continues.
 
 ### Chinese text is missing
 
@@ -181,8 +181,10 @@ LingoSlate retries recoverable WebSocket failures and preserves finalized text. 
 
 ### A session was not ended manually
 
-Reopen LingoSlate and check History. Stable transcript data is checkpointed during class, and the app attempts to recover readable recordings. A Mac sleep lasting ten minutes also triggers automatic finalization.
+Quitting during a class saves it first, which can take up to a minute. After a crash or power loss, reopen LingoSlate and check History: the recording is recovered up to the last moments, and captions up to about 15 seconds before the interruption. A Mac sleep lasting ten minutes also triggers automatic finalization.
 
 ### Disk usage is growing
+
+During a class the recording is stored uncompressed, about 350 MB per hour at 48 kHz. It is converted to a much smaller M4A when the class ends.
 
 Recordings use approximately 22 MB per hour, while optional models use several gigabytes. Export sessions you need, delete sessions from History, and remove model caches only when you are prepared to download them again.

@@ -1,26 +1,77 @@
+import AppKit
 import LingoSlateCore
 import SwiftUI
 
 @main
 struct LingoSlateMacApp: App {
-    @StateObject private var profileStore = UserProfileStore()
-    @StateObject private var sonioxCredentialStore = SonioxCredentialStore()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup {
-            ClassroomWorkspaceView(
-                profileStore: profileStore,
-                sonioxCredentialStore: sonioxCredentialStore
-            )
+        // One microphone and one session, so there is only one window.
+        Window("LingoSlate", id: "classroom") {
+            ClassroomWorkspaceView(model: appDelegate.model)
         }
         .defaultSize(width: 1_000, height: 680)
         .windowResizability(.contentMinSize)
 
         Settings {
             UserProfileSettingsView(
-                profileStore: profileStore,
-                sonioxCredentialStore: sonioxCredentialStore
+                profileStore: appDelegate.profileStore,
+                sonioxCredentialStore: appDelegate.sonioxCredentialStore
             )
         }
+    }
+}
+
+/// Owns the session, so closing the window or quitting cannot discard a running class.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let profileStore = UserProfileStore()
+    let sonioxCredentialStore = SonioxCredentialStore()
+    private(set) lazy var model = AppModel(
+        profileStore: profileStore,
+        sonioxCredentialStore: sonioxCredentialStore
+    )
+    private var isTerminating = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(
+            self,
+            selector: #selector(workspaceWillSleep(_:)),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(workspaceDidWake(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func applicationShouldTerminate(
+        _ sender: NSApplication
+    ) -> NSApplication.TerminateReply {
+        guard !isTerminating else { return .terminateLater }
+        guard model.isActive else { return .terminateNow }
+        isTerminating = true
+        Task {
+            await model.finishForTermination()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    @objc private func workspaceWillSleep(_ notification: Notification) {
+        model.handleSystemWillSleep()
+    }
+
+    @objc private func workspaceDidWake(_ notification: Notification) {
+        model.handleSystemDidWake()
     }
 }

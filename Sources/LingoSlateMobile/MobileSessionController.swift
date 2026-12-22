@@ -16,7 +16,10 @@ public enum MobileSessionState: Equatable, Sendable {
 public final class MobileSessionController: ObservableObject {
     public typealias APIKeyProvider = @Sendable () async throws -> String
     public typealias CaptureFactory = @Sendable (URL) -> any AudioCaptureEngine
-    public typealias RecognitionFactory = @Sendable (String) -> any SpeechRecognitionEngine
+    /// Receives a provider rather than a key: broker keys open one stream each, so every
+    /// reconnect needs a new one.
+    public typealias RecognitionFactory =
+        @Sendable (@escaping APIKeyProvider) -> any SpeechRecognitionEngine
 
     @Published public private(set) var state: MobileSessionState = .idle
     @Published public private(set) var snapshot = TranscriptSnapshot()
@@ -32,6 +35,7 @@ public final class MobileSessionController: ObservableObject {
 
     private var capture: (any AudioCaptureEngine)?
     private var recognition: (any SpeechRecognitionEngine)?
+    private var pipeline: SubtitlePipeline?
     private var currentDocument: SessionDocument?
     private var eventTask: Task<Void, Never>?
     private var captureTask: Task<Void, Never>?
@@ -40,13 +44,14 @@ public final class MobileSessionController: ObservableObject {
     private var sessionID = UUID()
     private var lastCheckpointedFinalCount = 0
     private var lastCheckpointedTranslationCount = 0
+    private var recognitionFailureMessage: String?
 
     public init(
         apiKeyProvider: @escaping APIKeyProvider,
         sessionDirectoryURL: URL,
         captureFactory: @escaping CaptureFactory,
         recognitionFactory: @escaping RecognitionFactory = {
-            SonioxRecognitionEngine(apiKey: $0)
+            SonioxRecognitionEngine(apiKeyProvider: $0)
         }
     ) {
         self.apiKeyProvider = apiKeyProvider
@@ -99,6 +104,7 @@ public final class MobileSessionController: ObservableObject {
         currentDocument = nil
         lastCheckpointedFinalCount = 0
         lastCheckpointedTranslationCount = 0
+        recognitionFailureMessage = nil
         state = .preparing
         statusMessage = "正在连接 Soniox"
 
@@ -128,9 +134,11 @@ public final class MobileSessionController: ObservableObject {
                 document.audioFileName!
             )
             let capture = captureFactory(audioURL)
-            let recognition = recognitionFactory(key)
+            let keys = PrefetchedKeyProvider(firstKey: key, next: apiKeyProvider)
+            let recognition = recognitionFactory({ try await keys.key() })
             self.capture = capture
             self.recognition = recognition
+            self.pipeline = pipeline
 
             guard await capture.requestPermission() else {
                 throw MobileSessionError.microphonePermissionDenied
@@ -150,6 +158,7 @@ public final class MobileSessionController: ObservableObject {
             try await capture.start()
         } catch is CancellationError {
             await capture?.stop()
+            closeRecognition()
             await discardCurrentDocument()
             state = .idle
             statusMessage = "已取消"
@@ -166,16 +175,21 @@ public final class MobileSessionController: ObservableObject {
         statusMessage = "正在整理字幕"
         await capture?.stop()
         if wasPreparing {
+            closeRecognition()
             await discardCurrentDocument()
             state = .idle
             statusMessage = "已取消"
             return
         }
-        do {
-            try await recognition?.finalize()
-        } catch {
-            await fail(error.localizedDescription)
+        if recognitionFailureMessage == nil {
+            do {
+                try await recognition?.finalize()
+                return
+            } catch {
+                recognitionFailureMessage = error.localizedDescription
+            }
         }
+        await completeSession()
     }
 
     public func addMarker(_ kind: MarkerKind = .bookmark) {
@@ -197,6 +211,8 @@ public final class MobileSessionController: ObservableObject {
             for await value in await pipeline.snapshots() {
                 guard !Task.isCancelled else { return }
                 self?.receiveSnapshot(value)
+                // The stream keeps only the newest value, so waiting merges updates.
+                try? await Task.sleep(for: .milliseconds(200))
             }
         }
         eventTask = Task { [weak self] in
@@ -205,10 +221,11 @@ public final class MobileSessionController: ObservableObject {
                 await pipeline.consume(event)
                 switch event {
                 case .started:
-                    self?.state = .listening
-                    self?.statusMessage = "正在听课"
+                    self?.receiveRecognitionStarted()
+                case let .interrupted(message):
+                    self?.receiveRecognitionInterruption(message)
                 case let .failed(message):
-                    await self?.fail(message)
+                    _ = await self?.receiveRecognitionFailure(message)
                 case .finished:
                     await self?.completeSession()
                 default:
@@ -219,15 +236,20 @@ public final class MobileSessionController: ObservableObject {
         captureTask = Task.detached(priority: .userInitiated) { [weak self] in
             var inputLevelTask: Task<Void, Never>?
             defer { inputLevelTask?.cancel() }
+            var forwardsToRecognition = true
             for await event in capture.events {
                 guard !Task.isCancelled else { return }
                 switch event {
                 case let .frame(frame):
+                    guard forwardsToRecognition else { continue }
                     do {
                         try await recognition.accept(frame)
                     } catch {
-                        await self?.fail(error.localizedDescription)
-                        return
+                        let continuesRecording = await self?.receiveRecognitionFailure(
+                            error.localizedDescription
+                        )
+                        guard continuesRecording == true else { return }
+                        forwardsToRecognition = false
                     }
                 case let .inputLevel(level):
                     inputLevelTask?.cancel()
@@ -245,12 +267,43 @@ public final class MobileSessionController: ObservableObject {
         }
     }
 
+    private func receiveRecognitionStarted() {
+        guard state == .preparing || state == .listening else { return }
+        state = .listening
+        statusMessage = "正在听课"
+    }
+
+    private func receiveRecognitionInterruption(_ message: String) {
+        guard state == .listening else { return }
+        statusMessage = "字幕连接中断，正在重连；录音仍在继续"
+    }
+
+    /// The recording does not depend on Soniox, so it goes on without captions.
+    private func receiveRecognitionFailure(_ message: String) async -> Bool {
+        if state == .finishing { return true }
+        guard state == .listening else {
+            await fail(message)
+            return false
+        }
+        recognitionFailureMessage = message
+        statusMessage = "字幕已停止：\(message)。录音仍在继续"
+        return true
+    }
+
+    /// Closes the stream in the background; it is billed and holds a connection slot.
+    private func closeRecognition() {
+        guard let recognition else { return }
+        self.recognition = nil
+        Task { try? await recognition.finalize() }
+    }
+
     private func fail(_ message: String) async {
         guard case .failed = state else {
             state = .failed(message)
             statusMessage = message
             inputLevel = 0
             await capture?.stop()
+            closeRecognition()
             currentDocument?.endedAt = Date()
             currentDocument?.segments = snapshot.finalSegments
             currentDocument?.markers = markers
@@ -274,15 +327,18 @@ public final class MobileSessionController: ObservableObject {
     }
 
     private func scheduleCheckpoint() {
-        checkpointTask?.cancel()
+        guard checkpointTask == nil else { return }
         checkpointTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, let document = self?.currentDocument else { return }
-            try? await self?.sessionStore.save(document)
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, let self, let document = self.currentDocument else { return }
+            self.checkpointTask = nil
+            try? await self.sessionStore.save(document)
         }
     }
 
     private func completeSession() async {
+        guard state == .finishing || state == .listening else { return }
+        if let pipeline { receiveSnapshot(await pipeline.currentSnapshot()) }
         checkpointTask?.cancel()
         currentDocument?.endedAt = Date()
         currentDocument?.segments = snapshot.finalSegments
@@ -295,11 +351,12 @@ public final class MobileSessionController: ObservableObject {
         do {
             document.summary = DeterministicSummaryEngine.makeSummary(for: document)
             document.processedAt = Date()
+            document.failureMessage = recognitionFailureMessage.map { "字幕中途停止：\($0)" }
             document.isPostProcessingComplete = true
             currentDocument = document
             try await sessionStore.save(document)
             state = .complete
-            statusMessage = "课堂已保存"
+            statusMessage = document.failureMessage.map { "课堂已保存；\($0)" } ?? "课堂已保存"
             inputLevel = 0
         } catch {
             state = .failed(error.localizedDescription)
@@ -325,12 +382,31 @@ public final class MobileSessionController: ObservableObject {
         checkpointTask = nil
         capture = nil
         recognition = nil
+        pipeline = nil
     }
 
     private func ensureSessionIsCurrent(_ expectedID: UUID) throws {
         guard sessionID == expectedID, state != .finishing else {
             throw CancellationError()
         }
+    }
+}
+
+private actor PrefetchedKeyProvider {
+    private var firstKey: String?
+    private let next: MobileSessionController.APIKeyProvider
+
+    init(firstKey: String, next: @escaping MobileSessionController.APIKeyProvider) {
+        self.firstKey = firstKey
+        self.next = next
+    }
+
+    func key() async throws -> String {
+        if let firstKey {
+            self.firstKey = nil
+            return firstKey
+        }
+        return try await next()
     }
 }
 

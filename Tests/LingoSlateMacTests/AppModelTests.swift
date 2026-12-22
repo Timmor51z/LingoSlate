@@ -339,6 +339,66 @@ final class AppModelTests: XCTestCase {
     }
 
     @MainActor
+    func testSonioxFailureKeepsRecordingUntilTheUserStops() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LingoSlateSonioxFailure-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suiteName = "LingoSlateSonioxFailureDefaults-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let capture = FailingTestAudioCapture()
+        let recognition = FailingTestRecognitionEngine()
+        let model = AppModel(
+            profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+            settingsDefaults: defaults,
+            sessionDirectoryURL: directory,
+            sonioxRecognitionFactory: { _ in recognition },
+            audioCaptureFactory: { _ in capture }
+        )
+        let frame = AudioFrame(
+            samples: Array(repeating: 0.1, count: 16_000),
+            sampleRate: 16_000,
+            capturedAt: 0
+        )
+
+        model.processingMode = .soniox
+        model.startSession()
+        try await waitUntil { model.lifecycleState == .running }
+        await capture.emit(frame)
+        try await waitUntil { model.hasCaptionProblem }
+        XCTAssertEqual(model.lifecycleState, .running)
+        await capture.emit(frame)
+
+        await model.finishForTermination()
+
+        XCTAssertEqual(model.lifecycleState, .completed)
+        let documents = try await SessionStore(directoryURL: directory).list()
+        let document = try XCTUnwrap(documents.first)
+        XCTAssertEqual(document.failureMessage, "字幕中途停止：Forced recognition failure")
+        let audioURL = directory.appendingPathComponent(
+            try XCTUnwrap(document.audioFileName)
+        )
+        XCTAssertGreaterThan(try AVAudioFile(forReading: audioURL).length, 16_000)
+    }
+
+    @MainActor
+    func testProcessingModeIsRemembered() throws {
+        let suiteName = "LingoSlateProcessingMode-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let makeModel = {
+            AppModel(
+                profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+                settingsDefaults: defaults
+            )
+        }
+
+        makeModel().processingMode = .soniox
+
+        XCTAssertEqual(makeModel().processingMode, .soniox)
+    }
+
+    @MainActor
     private func waitUntil(
         timeout: Duration = .seconds(3),
         condition: @escaping @MainActor () -> Bool

@@ -255,7 +255,7 @@ Recommended stack:
 - VAD: FluidAudio local voice activity detection.
 - English ASR: benchmark Parakeet Unified English 0.6B and Nemotron Streaming 0.6B through FluidAudio/Core ML.
 - Live translation: Apple Translation.
-- Summary: Apple Foundation Models when available, with a deterministic fallback summary.
+- Summary: a deterministic extractive summary.
 - Storage: SwiftData metadata plus incrementally written local files for audio and exports; long recordings must not retain complete raw audio in memory.
 
 Local translation receives finalized clauses, not every provisional token. The clause builder commits on punctuation, endpoint detection, or a configurable silence boundary, while enforcing a maximum wait so long lecturer sentences do not block translation.
@@ -496,7 +496,7 @@ For a future commercial version, sensible packaging is:
 | Recording rules differ by institution and situation | Require a clear retention choice and provide reminders and visible recording state without offering legal conclusions |
 | Local and cloud transcripts may diverge during repair | Use canonical timestamps, segment revisions, and a user-visible diff before replacing text |
 
-For the first engineering release, target macOS 26 on Apple Silicon. This keeps the local model, Translation, ScreenCaptureKit, and optional Foundation Models paths coherent. Supporting older macOS versions should be a separate compatibility decision after the vertical slice works.
+For the first engineering release, target macOS 26 on Apple Silicon. This keeps the local model, Translation, and ScreenCaptureKit paths coherent. Supporting older macOS versions should be a separate compatibility decision after the vertical slice works.
 
 ## 15. Development plan
 
@@ -575,5 +575,4 @@ The MVP is ready for a student pilot when a user can:
 - [Soniox pricing](https://soniox.com/pricing)
 - [Apple ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit)
 - [Apple TranslationSession](https://developer.apple.com/documentation/translation/translationsession)
-- [Apple Foundation Models](https://developer.apple.com/documentation/foundationmodels/languagemodelsession)
 - [University of Waikato paper catalogue](https://www.waikato.ac.nz/study/papers/)

@@ -4,35 +4,7 @@ import SwiftUI
 import XCTest
 @testable import LingoSlateMac
 
-final class LocalSummaryEngineTests: XCTestCase {
-    func testSummaryPromptSamplesTheWholeSessionAndIncludesMarkers() {
-        let segments = (0..<100).map { index in
-            TranscriptSegment(
-                startTime: Double(index * 10),
-                endTime: Double(index * 10 + 5),
-                sourceText: "Segment \(index)",
-                translatedText: "第 \(index) 段",
-                state: .translated,
-                provider: "test"
-            )
-        }
-        let document = SessionDocument(
-            configuration: SessionConfiguration(course: Course(name: "Long Lecture")),
-            segments: segments,
-            markers: [SessionMarker(timestamp: 90, kind: .actionItem)]
-        )
-
-        let prompt = SummaryPromptBuilder.prompt(
-            for: document,
-            maximumCharacters: 10_000,
-            maximumSegments: 5
-        )
-
-        XCTAssertTrue(prompt.contains("Segment 0"))
-        XCTAssertTrue(prompt.contains("Segment 99"))
-        XCTAssertTrue(prompt.contains("MARKER actionItem [01:30]"))
-    }
-
+final class WorkspaceRenderingTests: XCTestCase {
     @MainActor
     func testSummaryViewRendersAtMinimumWorkspaceWidth() throws {
         let summary = SessionSummary(

@@ -38,6 +38,10 @@ struct ClassroomWorkspaceView: View {
         )
     }
 
+    init(model: AppModel) {
+        _model = StateObject(wrappedValue: model)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             sessionToolbar
@@ -67,20 +71,6 @@ struct ClassroomWorkspaceView: View {
             if isWarmingUp {
                 focusedField = nil
             }
-        }
-        .onReceive(
-            NSWorkspace.shared.notificationCenter.publisher(
-                for: NSWorkspace.willSleepNotification
-            )
-        ) { _ in
-            model.handleSystemWillSleep()
-        }
-        .onReceive(
-            NSWorkspace.shared.notificationCenter.publisher(
-                for: NSWorkspace.didWakeNotification
-            )
-        ) { _ in
-            model.handleSystemDidWake()
         }
         .sheet(isPresented: $isShowingHistory) {
             SessionHistoryView(directoryURL: model.storedSessionDirectoryURL)
@@ -266,10 +256,7 @@ struct ClassroomWorkspaceView: View {
             }
 
             if model.isActive, model.audioSource == .microphone {
-                ProgressView(value: Double(model.inputLevel))
-                    .progressViewStyle(.linear)
-                    .frame(width: 72)
-                    .accessibilityLabel("麦克风输入电平")
+                InputLevelView(meter: model.inputLevelMeter)
 
                 if let sampleRate = model.captureSampleRate {
                     Text("\(Int(sampleRate / 1_000)) kHz")
@@ -377,7 +364,7 @@ struct ClassroomWorkspaceView: View {
                             segment: segment,
                             isCurrent: segment.id == model.snapshot.finalSegments.last?.id,
                             showsTranslation: showsLiveTranslation,
-                            onCorrection: { model.correctSegment(id: segment.id, sourceText: $0) }
+                            model: model
                         )
                         .id(segment.id)
                     }
@@ -519,7 +506,7 @@ struct ClassroomWorkspaceView: View {
     private var statusColor: Color {
         switch model.lifecycleState {
         case .running:
-            return .green
+            return model.hasCaptionProblem ? .orange : .green
         case .failed:
             return .red
         case .completed:
@@ -561,7 +548,7 @@ struct ClassroomWorkspaceView: View {
             reuse = "等待开课验证"
         }
         return "转写：\(asr)\n快速翻译：\(quickTranslation)\n高质量精译：\(enhancedTranslation)\n"
-            + "生成术语：\(diagnostics.generatedTermCount) 个\n预热引擎：\(reuse)\n\n"
+            + "预热引擎：\(reuse)\n\n"
             + diagnostics.terms.joined(separator: ", ")
     }
 }
@@ -662,6 +649,17 @@ private struct AppleTranslationSessionHost: View {
     }
 }
 
+private struct InputLevelView: View {
+    @ObservedObject var meter: InputLevelMeter
+
+    var body: some View {
+        ProgressView(value: Double(meter.level))
+            .progressViewStyle(.linear)
+            .frame(width: 72)
+            .accessibilityLabel("麦克风输入电平")
+    }
+}
+
 private struct TranslationStatusLabel: View {
     @ObservedObject var engine: AppleTranslationEngine
     let isEnhanced: Bool
@@ -697,7 +695,8 @@ private struct SubtitleRow: View {
     let segment: TranscriptSegment
     let isCurrent: Bool
     let showsTranslation: Bool
-    let onCorrection: (String) -> Void
+    // A plain reference, not a closure, so SwiftUI can skip rows whose values are unchanged.
+    let model: AppModel
     @State private var isEditing = false
     @State private var editedSourceText = ""
 
@@ -774,7 +773,7 @@ private struct SubtitleRow: View {
     private func saveCorrection() {
         let corrected = editedSourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !corrected.isEmpty else { return }
-        onCorrection(corrected)
+        model.correctSegment(id: segment.id, sourceText: corrected)
         isEditing = false
     }
 }

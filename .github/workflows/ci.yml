@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version
+      - uses: actions/cache@v4
+        with:
+          path: .build
+          key: swift-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.resolved') }}-${{ github.sha }}
+          restore-keys: swift-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.resolved') }}-
+      - name: Test
+        run: swift test --disable-sandbox
+      - name: Build iOS library
+        run: >-
+          xcodebuild build -quiet
+          -project Apps/LingoSlateIOS/LingoSlateIOS.xcodeproj
+          -scheme LingoSlateIOS
+          -destination 'generic/platform=iOS Simulator'
+          CODE_SIGNING_ALLOWED=NO
+
+  key-broker:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Backend/soniox-key-broker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test

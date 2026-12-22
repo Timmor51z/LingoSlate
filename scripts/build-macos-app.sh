@@ -15,11 +15,20 @@ if [[ -z "${DEVELOPER_DIR:-}" ]]; then
     done
 fi
 
-cd "$ROOT_DIR"
-swift build --disable-sandbox -c debug --product LingoSlateMac
+# Debug builds use several times the CPU of release builds during a class.
+CONFIGURATION="${CONFIGURATION:-release}"
 
-BIN_DIR="$(swift build --disable-sandbox -c debug --show-bin-path)"
-MLX_METALLIB="$("$ROOT_DIR/scripts/build-mlx-metallib.sh")"
+cd "$ROOT_DIR"
+swift build --disable-sandbox -c "$CONFIGURATION" --product LingoSlateMac
+
+BIN_DIR="$(swift build --disable-sandbox -c "$CONFIGURATION" --show-bin-path)"
+# Only High accuracy mode uses MLX, which needs Apple Silicon and the Metal Toolchain.
+MLX_METALLIB=""
+if [[ "$(uname -m)" == "arm64" ]] && xcrun --find metal >/dev/null 2>&1; then
+    MLX_METALLIB="$("$ROOT_DIR/scripts/build-mlx-metallib.sh")"
+else
+    print -u2 "Metal compiler or Apple Silicon not found: High accuracy mode will not work."
+fi
 APP_ICON="$("$ROOT_DIR/scripts/build-app-icon.sh")"
 APP_DIR="$ROOT_DIR/.build/LingoSlate.app"
 CONTENTS_DIR="$APP_DIR/Contents"
@@ -29,7 +38,9 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$ROOT_DIR/Resources/LingoSlate-Info.plist" "$CONTENTS_DIR/Info.plist"
 cp "$BIN_DIR/LingoSlateMac" "$MACOS_DIR/LingoSlate"
-cp "$MLX_METALLIB" "$MACOS_DIR/mlx.metallib"
+if [[ -n "$MLX_METALLIB" ]]; then
+    cp "$MLX_METALLIB" "$MACOS_DIR/mlx.metallib"
+fi
 cp "$APP_ICON" "$RESOURCES_DIR/LingoSlate.icns"
 chmod +x "$MACOS_DIR/LingoSlate"
 

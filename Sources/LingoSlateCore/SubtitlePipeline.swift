@@ -19,7 +19,8 @@ public actor SubtitlePipeline {
     private var replacementSegmentIDs: Set<UUID> = []
     private var completedReplacementSegmentIDs: Set<UUID> = []
     private var translationPhase: TranslationPhase = .live
-    private var learnedCorrections: [String: String] = [:]
+    private let storedCorrections: [PhraseCorrection]
+    private var learnedCorrections: [PhraseCorrection] = []
 
     public init(
         course: Course,
@@ -36,8 +37,13 @@ public actor SubtitlePipeline {
         self.maximumPendingTranslations = max(1, maximumPendingTranslations)
         self.termNormalizer = TranscriptTermNormalizer(
             course: course,
-            approvedTerms: self.approvedTerms + recognitionCorrections
+            approvedTerms: self.approvedTerms
         )
+        // User corrections are applied literally. Feeding them to the fuzzy term matcher
+        // would rewrite later sentences that merely look similar.
+        self.storedCorrections = recognitionCorrections.filter(\.isApproved).flatMap { term in
+            term.aliases.compactMap { PhraseCorrection(heard: $0, corrected: term.source) }
+        }
     }
 
     public func snapshots() -> AsyncStream<TranscriptSnapshot> {
@@ -63,7 +69,7 @@ public actor SubtitlePipeline {
 
     public func consume(_ event: RecognitionEvent) async {
         switch event {
-        case .started:
+        case .started, .interrupted:
             break
 
         case let .provisional(id, text, startTime, endTime, provider):
@@ -256,7 +262,16 @@ public actor SubtitlePipeline {
         finalSegments[index].translationFailureReason = nil
         finalSegments[index].sourceLanguage = nil
         markTranslationEligibility(&finalSegments[index])
-        learnedCorrections[originalSourceText.lowercased()] = sourceText
+        if let correction = TranscriptCorrectionLearner.learnablePhrase(
+            heard: originalSourceText,
+            corrected: sourceText,
+            courseTerms: course.recognitionTerms ?? []
+        ).flatMap({ PhraseCorrection(heard: $0.heard, corrected: $0.corrected) }) {
+            learnedCorrections.removeAll {
+                $0.heard.caseInsensitiveCompare(correction.heard) == .orderedSame
+            }
+            learnedCorrections.append(correction)
+        }
         publish()
         guard finalSegments[index].translationExclusionReason == nil else { return }
         scheduleTranslation(
@@ -355,13 +370,14 @@ public actor SubtitlePipeline {
         with replacements: [TranscriptSegment],
         progress: (@Sendable (_ completed: Int, _ total: Int) -> Void)?
     ) async -> Bool {
-        cancelPendingTranslations()
-        let originalFinalSegments = finalSegments
-        let originalTranslationPhase = translationPhase
+        // Decide first: when the live transcript is kept, its pending translations must survive.
         guard !replacements.isEmpty,
               !finalSegments.contains(where: \.isUserCorrected) else {
             return false
         }
+        cancelPendingTranslations()
+        let originalFinalSegments = finalSegments
+        let originalTranslationPhase = translationPhase
 
         finalSegments = replacements.map { segment in
             var segment = segment
@@ -641,20 +657,8 @@ public actor SubtitlePipeline {
 
     private func normalizeSourceText(_ text: String) -> String {
         var result = termNormalizer.normalize(text)
-        for (heard, corrected) in learnedCorrections {
-            let pattern = "(?<![\\p{L}\\p{N}])"
-                + NSRegularExpression.escapedPattern(for: heard)
-                + "(?![\\p{L}\\p{N}])"
-            guard let expression = try? NSRegularExpression(
-                pattern: pattern,
-                options: [.caseInsensitive]
-            ) else { continue }
-            let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = expression.stringByReplacingMatches(
-                in: result,
-                range: range,
-                withTemplate: NSRegularExpression.escapedTemplate(for: corrected)
-            )
+        for correction in storedCorrections + learnedCorrections {
+            result = correction.apply(to: result)
         }
         return result
     }

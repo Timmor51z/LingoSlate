@@ -6,6 +6,12 @@ import AppKit
 import Combine
 import Foundation
 
+/// Updates many times a second, so only the meter observes it instead of the whole window.
+@MainActor
+final class InputLevelMeter: ObservableObject {
+    @Published fileprivate(set) var level: Float = 0
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var courseName = ""
@@ -16,6 +22,7 @@ final class AppModel: ObservableObject {
     @Published var processingMode: ProcessingMode = .local {
         didSet {
             guard oldValue != processingMode else { return }
+            settingsDefaults.set(processingMode.rawValue, forKey: Self.processingModeKey)
             if processingMode == .soniox, !sonioxCredentialStore.hasAPIKey {
                 statusMessage = "请先在设置中配置 Soniox API Key"
             }
@@ -34,7 +41,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var markers: [SessionMarker] = []
     @Published private(set) var statusMessage = "就绪"
     @Published private(set) var startedAt: Date?
-    @Published private(set) var inputLevel: Float = 0
     @Published private(set) var captureSampleRate: Double?
     @Published private(set) var isWarmingUp = false
     @Published private(set) var summary: SessionSummary?
@@ -43,6 +49,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var savedAudioURL: URL?
     @Published private(set) var warmupDiagnostics: SessionPreparationDiagnostics?
     @Published private(set) var isInputLevelLow = false
+    /// Captions are interrupted while the recording continues.
+    @Published private(set) var hasCaptionProblem = false
     @Published private(set) var availableInputDevices: [MicrophoneInputDevice] = []
     @Published var selectedInputDeviceUID: String? {
         didSet {
@@ -54,6 +62,7 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var isTestingMicrophone = false
 
+    let inputLevelMeter = InputLevelMeter()
     private let stateMachine = SessionStateMachine()
     private let sessionDirectoryURL: URL
     private let sessionStore: SessionStore
@@ -64,9 +73,8 @@ final class AppModel: ObservableObject {
     private let recognitionEngineFactory: (LocalRecognitionProfile) -> any SpeechRecognitionEngine
     private let sonioxRecognitionFactory: (String) -> any SpeechRecognitionEngine
     private let audioCaptureFactory: (String?) -> any AudioCaptureEngine
-    private let coursePreparationService = CoursePreparationService()
     private let correctionStore: TranscriptCorrectionStore
-    private let summaryEngine = LocalSummaryEngine()
+    private let summaryEngine = DeterministicSummaryEngine()
     let translationEngine = AppleTranslationEngine()
     private let refinementTranslationEngine = TranslateGemmaTranslationEngine()
 
@@ -82,8 +90,8 @@ final class AppModel: ObservableObject {
     private var postClassTask: Task<Void, Never>?
     private var finalizationTask: Task<Void, Never>?
     private var checkpointTask: Task<Void, Never>?
+    private var delayedCheckpointTask: Task<Void, Never>?
     private var warmupTask: Task<Void, Never>?
-    private var coursePreparationTask: Task<CoursePreparationResult, Never>?
     private var translationPreparationTask: Task<Bool, Never>?
     private var refinementPreparationTask: Task<Bool, Never>?
     private var enhancedModelReleaseTask: Task<Void, Never>?
@@ -91,17 +99,21 @@ final class AppModel: ObservableObject {
     private var prewarmedSignature: RecognitionWarmupSignature?
     private var warmupDiagnosticsSignature: RecognitionWarmupSignature?
     private var inputQualityMonitor = AudioInputQualityMonitor()
-    private var lastCheckpointedFinalCount = 0
-    private var lastCheckpointedTranslationCount = 0
-    private var lastCheckpointedRefinedCount = 0
+    private var lastCheckpointedProgress = TranscriptProgress()
     private var isCompletingSession = false
     private var isHandlingFailure = false
     private var isStoppingSession = false
     private var pendingCompletionNotice: String?
+    private var recognitionFailureMessage: String?
+    private var finalizationInterruption: String?
     private var microphoneTestTask: Task<Void, Never>?
     private var microphoneTestURL: URL?
 
     private static let selectedInputDeviceKey = "lingoslate.selected-input-device.v1"
+    private static let processingModeKey = "lingoslate.processing-mode.v1"
+    private static let snapshotRefreshInterval = Duration.milliseconds(200)
+    private static let checkpointInterval = Duration.seconds(15)
+    private static let terminationTimeout = Duration.seconds(60)
     private static let sleepSessionIDKey = "lingoslate.active-session-sleep-id.v1"
     private static let sleepStartedAtKey = "lingoslate.active-session-sleep-started-at.v1"
     private static let sleepAutoStopInterval: TimeInterval = 10 * 60
@@ -141,6 +153,10 @@ final class AppModel: ObservableObject {
             ? storedDeviceUID
             : MicrophoneDeviceCatalog.defaultInputDeviceUID() ?? devices.first?.uid
         sessionStore = SessionStore(directoryURL: sessionDirectoryURL)
+        if let storedMode = settingsDefaults.string(forKey: Self.processingModeKey)
+            .flatMap(ProcessingMode.init(rawValue:)) {
+            processingMode = storedMode
+        }
         Task { [weak self] in
             await self?.recoverInterruptedSessions()
         }
@@ -179,9 +195,11 @@ final class AppModel: ObservableObject {
 
     private func recoverInterruptedSessions() async {
         let sleepCheckpoint = storedSleepCheckpoint()
-        let recoveredURLs = SessionAudioBuffer.recoverStaleRecordings(
-            in: sessionDirectoryURL
-        )
+        let directoryURL = sessionDirectoryURL
+        // Encoding a recovered lecture takes a while and must not block the window.
+        let recoveredURLs = await Task.detached(priority: .utility) {
+            SessionAudioBuffer.recoverStaleRecordings(in: directoryURL)
+        }.value
         var recoveredSessionIDs = Set<UUID>()
         var recoveredAfterLongSleep = false
 
@@ -285,6 +303,8 @@ final class AppModel: ObservableObject {
         snapshotTask?.cancel()
         finalizationTask?.cancel()
         checkpointTask?.cancel()
+        delayedCheckpointTask?.cancel()
+        delayedCheckpointTask = nil
         postClassTask?.cancel()
         postClassTask = nil
         enhancedModelReleaseTask?.cancel()
@@ -366,13 +386,14 @@ final class AppModel: ObservableObject {
         isSummarizing = false
         savedAudioURL = nil
         startedAt = nil
-        inputLevel = 0
+        inputLevelMeter.level = 0
         isInputLevelLow = false
         inputQualityMonitor.reset()
         captureSampleRate = nil
-        lastCheckpointedFinalCount = 0
-        lastCheckpointedTranslationCount = 0
-        lastCheckpointedRefinedCount = 0
+        lastCheckpointedProgress = TranscriptProgress()
+        recognitionFailureMessage = nil
+        finalizationInterruption = nil
+        hasCaptionProblem = false
         isCompletingSession = false
         isHandlingFailure = false
         statusMessage = "正在检查麦克风权限"
@@ -388,6 +409,8 @@ final class AppModel: ObservableObject {
             for await value in stream {
                 guard !Task.isCancelled else { return }
                 await self?.receiveSnapshot(value)
+                // The stream keeps only the newest value, so waiting merges updates.
+                try? await Task.sleep(for: Self.snapshotRefreshInterval)
             }
         }
 
@@ -399,8 +422,10 @@ final class AppModel: ObservableObject {
                 switch event {
                 case .started:
                     await self?.receiveRecognitionStarted()
+                case let .interrupted(message):
+                    await self?.receiveRecognitionInterruption(message)
                 case let .failed(message):
-                    await self?.markFailed(message)
+                    _ = await self?.receiveRecognitionFailure(message)
                 case .finished:
                     await self?.receiveRecognitionFinished(
                         pipeline: pipeline,
@@ -430,6 +455,7 @@ final class AppModel: ObservableObject {
 
         captureTask = Task.detached(priority: .userInitiated) { [weak self] in
             var inputLevelTask: Task<Void, Never>?
+            var forwardsToRecognition = true
             defer { inputLevelTask?.cancel() }
             for await event in capture.events {
                 guard !Task.isCancelled else { return }
@@ -448,10 +474,19 @@ final class AppModel: ObservableObject {
                         if recordingCapture == nil {
                             try await audioBuffer.append(frame)
                         }
-                        try await engine.accept(frame)
                     } catch {
                         await self?.markFailed(error.localizedDescription)
                         return
+                    }
+                    guard forwardsToRecognition else { continue }
+                    do {
+                        try await engine.accept(frame)
+                    } catch {
+                        let continuesRecording = await self?.receiveRecognitionFailure(
+                            error.localizedDescription
+                        )
+                        guard continuesRecording == true else { return }
+                        forwardsToRecognition = false
                     }
                 case let .failed(message):
                     await self?.markFailed(message)
@@ -519,7 +554,8 @@ final class AppModel: ObservableObject {
             return
         }
 
-        guard let recognitionEngine else {
+        let recognitionEngine = self.recognitionEngine
+        guard recognitionEngine != nil || recognitionFailureMessage != nil else {
             statusMessage = "正在保存课堂"
             return
         }
@@ -546,11 +582,44 @@ final class AppModel: ObservableObject {
                 await self.captureTask?.value
                 _ = try await self.stateMachine.beginFinalizing()
                 self.lifecycleState = await self.stateMachine.currentState()
-                try await recognitionEngine.finalize()
+                if self.recognitionFailureMessage == nil {
+                    do {
+                        try await recognitionEngine?.finalize()
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        guard self.keepsRecordingWithoutCaptions else { throw error }
+                        self.recognitionFailureMessage = self.recognitionFailureMessage
+                            ?? error.localizedDescription
+                    }
+                }
+                if self.recognitionFailureMessage != nil,
+                   let pipeline = self.pipeline,
+                   let course = self.currentDocument?.configuration.course {
+                    await self.receiveRecognitionFinished(
+                        pipeline: pipeline,
+                        course: course,
+                        runsPostClassOptimization: false
+                    )
+                }
             } catch {
                 await self.markFailed(error.localizedDescription)
             }
         }
+    }
+
+    /// Saves a running class before the app quits. Anything that does not finish in time is
+    /// recovered from the raw recording at the next launch.
+    func finishForTermination() async {
+        microphoneTestTask?.cancel()
+        warmupTask?.cancel()
+        if lifecycleState != .finalizing { stopSession() }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: Self.terminationTimeout)
+        while isActive, clock.now < deadline {
+            skipPostClassOptimization()
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        await checkpointTask?.value
     }
 
     func handleSystemWillSleep(at date: Date = Date()) {
@@ -616,18 +685,11 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             await self.discardPrewarmedEngine()
 
-            let preparationTask = Task {
-                await self.coursePreparationService.prepare(
-                    courseName: preparedCourseName,
-                    profile: profile
-                )
-            }
             let translationTask = Task {
                 preparedMode == .soniox
                     ? true
                     : await self.translationEngine.prepare()
             }
-            self.coursePreparationTask = preparationTask
             self.translationPreparationTask = translationTask
             self.refinementPreparationTask = nil
             let engine: (any SpeechRecognitionEngine)? = preparedMode == .soniox
@@ -643,7 +705,6 @@ final class AppModel: ObservableObject {
                     try Task.checkCancellation()
                 }
 
-                let preparation = await preparationTask.value
                 let translationReady = await translationTask.value
                 let refinementReady: Bool
                 if preparedMode == .highAccuracy {
@@ -669,15 +730,20 @@ final class AppModel: ObservableObject {
                     throw CancellationError()
                 }
 
-                self.mergePreparedTerms(preparation.terms)
+                self.mergePreparedTerms(
+                    CourseTermSeedBuilder.suggestions(
+                        courseName: preparedCourseName,
+                        schoolName: profile.schoolName
+                    )
+                )
                 let actualTerms = self.parsedCourseTerms
                 let diagnostics = SessionPreparationDiagnostics(
                     asrModelReady: preparedMode != .soniox
                         || self.sonioxCredentialStore.hasAPIKey,
                     quickTranslationReady: translationReady,
                     enhancedTranslationReady: refinementReady,
-                    usedFoundationModel: preparation.usedFoundationModel,
-                    generatedTermCount: preparation.generatedTermCount,
+                    usedFoundationModel: false,
+                    generatedTermCount: 0,
                     terms: actualTerms
                 )
                 self.prewarmedEngine = engine
@@ -686,7 +752,6 @@ final class AppModel: ObservableObject {
                 self.warmupDiagnosticsSignature = self.currentWarmupSignature
                 self.isWarmingUp = false
                 self.warmupTask = nil
-                self.coursePreparationTask = nil
                 self.translationPreparationTask = nil
                 self.refinementPreparationTask = nil
                 self.isEnhancedTranslationReady = refinementReady
@@ -701,30 +766,24 @@ final class AppModel: ObservableObject {
                     self.statusMessage = "预热完成，本地精译未就绪，将使用快速翻译"
                 } else if preparedMode == .highAccuracy {
                     self.statusMessage = "预热完成，转写与高质量精译已就绪，术语 \(actualTerms.count) 个"
-                } else if preparation.usedFoundationModel {
-                    self.statusMessage = "预热完成，候选术语 \(actualTerms.count) 个"
                 } else {
                     self.statusMessage = "预热完成，课程术语 \(actualTerms.count) 个"
                 }
             } catch is CancellationError {
-                preparationTask.cancel()
                 translationTask.cancel()
                 self.refinementPreparationTask?.cancel()
                 try? await engine?.finalize()
                 self.isWarmingUp = false
                 self.warmupTask = nil
-                self.coursePreparationTask = nil
                 self.translationPreparationTask = nil
                 self.refinementPreparationTask = nil
                 self.statusMessage = "预热已取消"
             } catch {
-                preparationTask.cancel()
                 translationTask.cancel()
                 self.refinementPreparationTask?.cancel()
                 try? await engine?.finalize()
                 self.isWarmingUp = false
                 self.warmupTask = nil
-                self.coursePreparationTask = nil
                 self.translationPreparationTask = nil
                 self.refinementPreparationTask = nil
                 self.statusMessage = "预热失败：\(error.localizedDescription)"
@@ -735,7 +794,6 @@ final class AppModel: ObservableObject {
     func cancelWarmup() {
         guard isWarmingUp else { return }
         statusMessage = "正在取消预热"
-        coursePreparationTask?.cancel()
         translationPreparationTask?.cancel()
         refinementPreparationTask?.cancel()
         translationEngine.cancelPreparation()
@@ -849,7 +907,6 @@ final class AppModel: ObservableObject {
     func resetForNextSession() {
         guard !isActive else { return }
         warmupTask?.cancel()
-        coursePreparationTask?.cancel()
         translationPreparationTask?.cancel()
         refinementPreparationTask?.cancel()
         startupTask?.cancel()
@@ -860,6 +917,8 @@ final class AppModel: ObservableObject {
         postClassTask?.cancel()
         finalizationTask?.cancel()
         checkpointTask?.cancel()
+        delayedCheckpointTask?.cancel()
+        delayedCheckpointTask = nil
         startupTask = nil
         eventTask = nil
         captureTask = nil
@@ -869,7 +928,6 @@ final class AppModel: ObservableObject {
         finalizationTask = nil
         checkpointTask = nil
         warmupTask = nil
-        coursePreparationTask = nil
         translationPreparationTask = nil
         refinementPreparationTask = nil
         pipeline = nil
@@ -884,13 +942,14 @@ final class AppModel: ObservableObject {
         warmupDiagnosticsSignature = nil
         markers = []
         startedAt = nil
-        inputLevel = 0
+        inputLevelMeter.level = 0
         isInputLevelLow = false
         inputQualityMonitor.reset()
         captureSampleRate = nil
-        lastCheckpointedFinalCount = 0
-        lastCheckpointedTranslationCount = 0
-        lastCheckpointedRefinedCount = 0
+        lastCheckpointedProgress = TranscriptProgress()
+        recognitionFailureMessage = nil
+        finalizationInterruption = nil
+        hasCaptionProblem = false
         isCompletingSession = false
         isHandlingFailure = false
         isStoppingSession = false
@@ -923,24 +982,33 @@ final class AppModel: ObservableObject {
     }
 
     private func receiveSnapshot(_ value: TranscriptSnapshot) {
+        guard value != snapshot else { return }
         snapshot = value
-        let finalCount = value.finalSegments.count
-        let translationCount = value.finalSegments.lazy.filter {
-            $0.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        }.count
-        let refinedCount = value.finalSegments.lazy.filter {
-            $0.translationProvider == self.refinementTranslationEngine.identifier
-        }.count
-        guard finalCount != lastCheckpointedFinalCount
-                || translationCount != lastCheckpointedTranslationCount
-                || refinedCount != lastCheckpointedRefinedCount else { return }
-        lastCheckpointedFinalCount = finalCount
-        lastCheckpointedTranslationCount = translationCount
-        lastCheckpointedRefinedCount = refinedCount
-        queueCheckpoint()
+        let progress = transcriptProgress(of: value)
+        guard progress != lastCheckpointedProgress else { return }
+        lastCheckpointedProgress = progress
+        if lifecycleState == .completed {
+            queueCheckpoint()
+        } else if !isCompletingSession {
+            scheduleCheckpoint()
+        }
+    }
+
+    private func transcriptProgress(of value: TranscriptSnapshot) -> TranscriptProgress {
+        var progress = TranscriptProgress(finalCount: value.finalSegments.count)
+        for segment in value.finalSegments {
+            if segment.translatedText?.isEmpty == false { progress.translationCount += 1 }
+            if segment.translationProvider == refinementTranslationEngine.identifier {
+                progress.refinedCount += 1
+            }
+        }
+        return progress
     }
 
     private func receiveRecognitionStarted() {
+        hasCaptionProblem = false
+        finalizationInterruption = nil
+        guard !isStoppingSession, lifecycleState != .finalizing else { return }
         if processingMode == .soniox, lifecycleState == .running {
             statusMessage = "Soniox 网络已恢复，正在云端转写与翻译"
             return
@@ -948,6 +1016,42 @@ final class AppModel: ObservableObject {
         statusMessage = processingMode == .soniox
             ? "Soniox 双语服务已就绪，正在连接麦克风"
             : "模型已就绪，正在连接麦克风"
+    }
+
+    private func receiveRecognitionInterruption(_ message: String) {
+        guard lifecycleState == .running, !isStoppingSession else {
+            finalizationInterruption = message
+            return
+        }
+        hasCaptionProblem = true
+        statusMessage = "字幕连接中断，正在重连；录音仍在继续（\(message)）"
+    }
+
+    /// Local recognition runs on this Mac, so its failures end the session. A cloud failure
+    /// says nothing about the microphone, and the lecture cannot be recorded again.
+    private var keepsRecordingWithoutCaptions: Bool {
+        currentDocument?.configuration.processingMode == .soniox
+    }
+
+    /// Returns whether the session goes on without captions.
+    private func receiveRecognitionFailure(_ message: String) async -> Bool {
+        guard keepsRecordingWithoutCaptions else {
+            await markFailed(message)
+            return false
+        }
+        // Finalizing reports the same failure and saves the session itself.
+        if isStoppingSession || lifecycleState == .completed { return true }
+        guard lifecycleState == .running else {
+            await markFailed(message)
+            return false
+        }
+        guard recognitionFailureMessage == nil else { return true }
+        recognitionFailureMessage = message
+        recognitionEngine = nil
+        hasCaptionProblem = true
+        statusMessage = "字幕已停止：\(message)。录音仍在继续，下课后请点“结束”保存"
+        queueCheckpoint()
+        return true
     }
 
     private func receiveRecognitionFinished(
@@ -995,11 +1099,12 @@ final class AppModel: ObservableObject {
     }
 
     private func receiveInputLevel(_ level: Float) {
-        inputLevel = level
-        isInputLevelLow = inputQualityMonitor.record(
+        inputLevelMeter.level = level
+        let isLow = inputQualityMonitor.record(
             level: level,
             at: ProcessInfo.processInfo.systemUptime
         )
+        if isLow != isInputLevelLow { isInputLevelLow = isLow }
     }
 
     private func receiveCaptureStopped() {
@@ -1007,7 +1112,7 @@ final class AppModel: ObservableObject {
             currentDocument?.endedAt = Date()
         }
         queueCheckpoint()
-        inputLevel = 0
+        inputLevelMeter.level = 0
         isInputLevelLow = false
         inputQualityMonitor.reset()
     }
@@ -1021,6 +1126,7 @@ final class AppModel: ObservableObject {
         guard !isHandlingFailure else { return }
         isHandlingFailure = true
         defer { isHandlingFailure = false }
+        cancelScheduledCheckpoint()
         let sleepAutoStopDate = pendingSleepAutoStopDate(at: Date())
 
         await audioCapture?.stop()
@@ -1051,7 +1157,7 @@ final class AppModel: ObservableObject {
             try? await stateMachine.transition(to: .failed(message: message))
         }
         lifecycleState = await stateMachine.currentState()
-        inputLevel = 0
+        inputLevelMeter.level = 0
         isInputLevelLow = false
         inputQualityMonitor.reset()
         isSummarizing = false
@@ -1065,6 +1171,7 @@ final class AppModel: ObservableObject {
     private func completeSession(translationOptimizationCompleted: Bool = true) async {
         guard !isCompletingSession else { return }
         isCompletingSession = true
+        cancelScheduledCheckpoint()
         defer { isCompletingSession = false }
 
         let current = await stateMachine.currentState()
@@ -1089,7 +1196,9 @@ final class AppModel: ObservableObject {
                 document.processedAt = Date()
                 document.segments = snapshot.finalSegments
                 document.markers = markers
-                document.failureMessage = nil
+                document.failureMessage = recognitionFailureMessage.map {
+                    "字幕中途停止：\($0)"
+                }
                 let refinableSegments = snapshot.finalSegments.filter {
                     $0.translationExclusionReason == nil
                 }
@@ -1166,6 +1275,11 @@ final class AppModel: ObservableObject {
                     }
                 }
             }
+            if let recognitionFailureMessage {
+                statusMessage += "；字幕中途停止：\(recognitionFailureMessage)"
+            } else if let finalizationInterruption {
+                statusMessage += "；结尾字幕可能不完整：\(finalizationInterruption)"
+            }
             if let pendingCompletionNotice {
                 statusMessage = "\(pendingCompletionNotice)；\(statusMessage)"
                 self.pendingCompletionNotice = nil
@@ -1189,7 +1303,7 @@ final class AppModel: ObservableObject {
             try? await stateMachine.transition(to: .idle)
         }
         lifecycleState = await stateMachine.currentState()
-        inputLevel = 0
+        inputLevelMeter.level = 0
         isInputLevelLow = false
         inputQualityMonitor.reset()
         statusMessage = "已取消"
@@ -1234,11 +1348,26 @@ final class AppModel: ObservableObject {
         return try await postClassAudioBuffer.finishWriting()
     }
 
+    private func scheduleCheckpoint() {
+        guard delayedCheckpointTask == nil else { return }
+        delayedCheckpointTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.checkpointInterval)
+            guard let self, !Task.isCancelled else { return }
+            self.queueCheckpoint()
+        }
+    }
+
+    private func cancelScheduledCheckpoint() {
+        delayedCheckpointTask?.cancel()
+        delayedCheckpointTask = nil
+    }
+
     private func queueCheckpoint() {
+        cancelScheduledCheckpoint()
         guard var document = currentDocument else { return }
         document.segments = snapshot.finalSegments
         document.markers = markers
-        document.isPostProcessingComplete = false
+        if lifecycleState != .completed { document.isPostProcessingComplete = false }
         currentDocument = document
 
         let previousTask = checkpointTask
@@ -1327,7 +1456,7 @@ final class AppModel: ObservableObject {
     private var parsedCourseTerms: [String] {
         var seen: Set<String> = []
         return courseTermsText.split { character in
-            character == "," || character == ";" || character.isNewline
+            ",;，；、".contains(character) || character.isNewline
         }.compactMap { rawTerm in
             let term = String(rawTerm).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !term.isEmpty else { return nil }
@@ -1505,6 +1634,12 @@ final class AppModel: ObservableObject {
         )
         postClassTask = nil
     }
+}
+
+private struct TranscriptProgress: Equatable {
+    var finalCount = 0
+    var translationCount = 0
+    var refinedCount = 0
 }
 
 private struct RecognitionWarmupSignature: Equatable {

@@ -5,7 +5,6 @@ public enum SonioxRecognitionError: LocalizedError, Sendable {
     case missingAPIKey
     case notStarted
     case invalidSampleRate(Double)
-    case audioBacklogExceeded
     case server(String)
 
     public var errorDescription: String? {
@@ -16,8 +15,6 @@ public enum SonioxRecognitionError: LocalizedError, Sendable {
             return "Soniox 转写尚未启动"
         case let .invalidSampleRate(sampleRate):
             return "Soniox 需要 16 kHz 音频，当前为 \(Int(sampleRate)) Hz"
-        case .audioBacklogExceeded:
-            return "Soniox 音频上传持续拥堵，请检查网络后重新开始课堂"
         case let .server(message):
             return "Soniox 转写失败：\(message)"
         }
@@ -25,6 +22,9 @@ public enum SonioxRecognitionError: LocalizedError, Sendable {
 }
 
 public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
+    /// Called for every connection, because broker-issued keys only open one stream.
+    public typealias APIKeyProvider = @Sendable () async throws -> String
+
     public nonisolated let events: AsyncStream<RecognitionEvent>
 
     private static let endpointURL = URL(
@@ -33,118 +33,171 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
     fileprivate static let sampleRate = 16_000.0
     private static let audioBatchSampleCount = 1_600
     private static let audioQueueCapacity = 1_024
+    private static let replayCapacitySeconds = 30.0
+    private static let connectionTimeout = Duration.seconds(10)
+    private static let pingInterval = Duration.seconds(5)
+    private static let pongTimeout = Duration.seconds(15)
+    private static let finalizationTimeout = Duration.seconds(20)
 
-    private let apiKey: String
+    private let apiKeyProvider: APIKeyProvider
     private let session: URLSession
+    private let clock = ContinuousClock()
     private let continuation: AsyncStream<RecognitionEvent>.Continuation
+    private var configuration: RecognitionConfiguration?
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
-    private var audioContinuation: AsyncStream<[Float]>.Continuation?
+    private var pingTask: Task<Void, Never>?
+    private var audioContinuation: AsyncStream<SonioxAudioChunk>.Continuation?
     private var audioSendTask: Task<Void, Never>?
+    private var isAudioDrained = false
     private var assembler = SonioxUtteranceAssembler()
-    private var startRequestData: Data?
     private var expectsTranslation = false
-    private var sentSampleCount = 0
+
+    // Positions count captured samples since the session started, so timestamps stay
+    // aligned with the recording even when audio is dropped or sent again.
+    private var acceptedSampleCount = 0
+    private var lostBeforePosition = 0
+    private var streamStartPosition = 0
+    private var streamPosition: Int?
+    private var unconfirmedAudio = SonioxAudioHistory(
+        capacity: Int(SonioxRecognitionEngine.replayCapacitySeconds
+            * SonioxRecognitionEngine.sampleRate)
+    )
+    private var replayQueue: [SonioxAudioChunk] = []
+
+    private var connectedAt: ContinuousClock.Instant?
+    private var lastPongAt: ContinuousClock.Instant?
     private var reconnectTask: Task<Void, Error>?
     private var reconnectGeneration = 0
     private var consecutiveReconnectAttempts = 0
+    private var isInterrupted = false
+    private var finalizationDeadline: ContinuousClock.Instant?
     private var isFinalizing = false
     private var isFinished = false
     private var terminalError: SonioxRecognitionError?
 
     public init(apiKey: String, session: URLSession = .shared) {
+        self.init(apiKeyProvider: { apiKey }, session: session)
+    }
+
+    public init(
+        apiKeyProvider: @escaping APIKeyProvider,
+        session: URLSession = .shared
+    ) {
         let pair = AsyncStream<RecognitionEvent>.makeStream(
             bufferingPolicy: .bufferingNewest(256)
         )
         events = pair.stream
         continuation = pair.continuation
-        self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.apiKeyProvider = apiKeyProvider
         self.session = session
     }
 
     public func start(configuration: RecognitionConfiguration) async throws {
+        guard !isFinished else { throw CancellationError() }
         guard socket == nil else { return }
-        guard !apiKey.isEmpty else { throw SonioxRecognitionError.missingAPIKey }
 
-        assembler = SonioxUtteranceAssembler(
-            expectsTranslation: configuration.translationTargetLanguage != nil
-        )
+        self.configuration = configuration
         expectsTranslation = configuration.translationTargetLanguage != nil
-        sentSampleCount = 0
+        assembler = SonioxUtteranceAssembler(expectsTranslation: expectsTranslation)
         consecutiveReconnectAttempts = 0
-        startRequestData = try SonioxStartRequestBuilder.make(
-            apiKey: apiKey,
-            configuration: configuration
-        )
         let socket = try await openSocket()
+        guard !Task.isCancelled, !isFinished else {
+            socket.cancel(with: .goingAway, reason: nil)
+            throw CancellationError()
+        }
 
-        self.socket = socket
-        let audioPair = AsyncStream<[Float]>.makeStream(
-            bufferingPolicy: .bufferingOldest(Self.audioQueueCapacity)
+        // When the network is slow, keep the newest audio: live captions matter most, and
+        // the local recording has everything.
+        let audioPair = AsyncStream<SonioxAudioChunk>.makeStream(
+            bufferingPolicy: .bufferingNewest(Self.audioQueueCapacity)
         )
         audioContinuation = audioPair.continuation
         audioSendTask = Task { [weak self] in
             await self?.sendAudio(audioPair.stream)
         }
-        startReceiving(from: socket)
+        use(socket)
         continuation.yield(.started)
     }
 
     public func accept(_ frame: AudioFrame) async throws {
         if let terminalError { throw terminalError }
+        guard !isFinalizing, !isFinished else { return }
         guard let audioContinuation else {
             throw SonioxRecognitionError.notStarted
         }
-        guard !isFinalizing, !isFinished else { return }
         guard abs(frame.sampleRate - Self.sampleRate) < 1 else {
             throw SonioxRecognitionError.invalidSampleRate(frame.sampleRate)
         }
         guard !frame.samples.isEmpty else { return }
-        if case .dropped = audioContinuation.yield(frame.samples) {
-            let error = SonioxRecognitionError.audioBacklogExceeded
-            fail(error)
-            throw error
+        let chunk = SonioxAudioChunk(start: acceptedSampleCount, samples: frame.samples)
+        acceptedSampleCount = chunk.end
+        if case let .dropped(oldest) = audioContinuation.yield(chunk) {
+            lostBeforePosition = max(lostBeforePosition, oldest.end)
         }
     }
 
     public func finalize() async throws {
         if let terminalError { throw terminalError }
-        guard !isFinished else { return }
-        guard socket != nil else { throw SonioxRecognitionError.notStarted }
+        guard !isFinished, !isFinalizing else { return }
+        guard let audioContinuation else {
+            // Cancelled while connecting: make start() drop the socket it is opening.
+            close()
+            throw SonioxRecognitionError.notStarted
+        }
         isFinalizing = true
-        audioContinuation?.finish()
-        audioContinuation = nil
-        await audioSendTask?.value
-        audioSendTask = nil
-        if let terminalError { throw terminalError }
-        guard let socket else { throw SonioxRecognitionError.notStarted }
-        try await socket.send(.string(""))
+        audioContinuation.finish()
+        self.audioContinuation = nil
 
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(15))
-        while !isFinished, terminalError == nil, clock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(50))
+        let deadline = clock.now.advanced(by: Self.finalizationTimeout)
+        finalizationDeadline = deadline
+        var endedSocket: URLSessionWebSocketTask?
+        while !isFinished, terminalError == nil, !Task.isCancelled, clock.now < deadline {
+            // A reconnect replaces the socket, and the new stream needs its own end marker.
+            if isAudioDrained, let socket, endedSocket !== socket {
+                do {
+                    try await sendReplay(on: socket)
+                    try await socket.send(.string(""))
+                    endedSocket = socket
+                } catch {
+                    try? await reconnect(after: error, failedSocket: socket)
+                }
+            } else {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
         }
 
-        if !isFinished, terminalError == nil {
-            receiveTask?.cancel()
-            socket.cancel(with: .goingAway, reason: nil)
-            fail("finalization_timeout: 等待最终转写结果超时")
-        }
         if let terminalError { throw terminalError }
+        if !isFinished {
+            // Captions so far are already delivered, so a missing tail must not fail the class.
+            continuation.yield(
+                .interrupted(message: "结束时未收到 Soniox 的最后结果，结尾几秒字幕可能缺失")
+            )
+            finishSuccessfully()
+        }
     }
 
-    private func sendAudio(_ stream: AsyncStream<[Float]>) async {
+    private func sendAudio(_ stream: AsyncStream<SonioxAudioChunk>) async {
+        defer { isAudioDrained = true }
         var batcher = SonioxAudioBatcher(targetSampleCount: Self.audioBatchSampleCount)
+        var batchStart = 0
+        var expectedStart = 0
         do {
-            for await samples in stream {
+            for await chunk in stream {
                 try Task.checkCancellation()
-                for batch in batcher.append(samples) {
+                if chunk.start != expectedStart {
+                    _ = batcher.finish()
+                    batchStart = chunk.start
+                }
+                expectedStart = chunk.end
+                for samples in batcher.append(chunk.samples) {
+                    let batch = SonioxAudioChunk(start: batchStart, samples: samples)
+                    batchStart = batch.end
                     try await send(batch)
                 }
             }
-            if let finalBatch = batcher.finish() {
-                try await send(finalBatch)
+            if let samples = batcher.finish() {
+                try await send(SonioxAudioChunk(start: batchStart, samples: samples))
             }
         } catch is CancellationError {
             return
@@ -153,35 +206,92 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         }
     }
 
-    private func send(_ samples: [Float]) async throws {
+    private func send(_ batch: SonioxAudioChunk) async throws {
         while true {
             try Task.checkCancellation()
-            let currentSocket: URLSessionWebSocketTask
-            if let socket {
-                currentSocket = socket
-            } else {
+            // Audio right after this batch was dropped, so the stream resumes later.
+            guard batch.end > lostBeforePosition else { return }
+            guard let currentSocket = socket else {
                 try await reconnect(after: nil, failedSocket: nil)
-                guard let socket else { throw SonioxRecognitionError.notStarted }
-                currentSocket = socket
+                continue
             }
             do {
-                try await currentSocket.send(.data(SonioxPCMEncoder.encode(samples)))
-                sentSampleCount += samples.count
+                if let last = replayQueue.last, last.end != batch.start {
+                    replayQueue.removeAll()
+                }
+                try await sendReplay(on: currentSocket)
+                if let streamPosition, streamPosition != batch.start {
+                    // Soniox timestamps assume gapless audio; a new stream restarts them.
+                    throw SonioxRetriableServerError(message: "网络过慢，部分音频未能上传")
+                }
+                try await transmit(batch, on: currentSocket)
                 return
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 try await reconnect(after: error, failedSocket: currentSocket)
             }
         }
     }
 
+    private func sendReplay(on currentSocket: URLSessionWebSocketTask) async throws {
+        while let chunk = replayQueue.first {
+            try await transmit(chunk, on: currentSocket)
+            replayQueue.removeFirst()
+        }
+    }
+
+    private func transmit(
+        _ chunk: SonioxAudioChunk,
+        on currentSocket: URLSessionWebSocketTask
+    ) async throws {
+        if let connectedAt {
+            let delay = SonioxCatchUpPolicy.delaySeconds(
+                sentSeconds: Double((streamPosition ?? chunk.start) - streamStartPosition)
+                    / Self.sampleRate,
+                elapsedSeconds: connectedAt.duration(to: clock.now).timeInterval
+            )
+            if streamPosition != nil, delay > 0 {
+                try await Task.sleep(for: .milliseconds(Int(delay * 1_000)))
+            }
+        }
+        try ensureCurrent(currentSocket)
+        if streamPosition == nil {
+            streamStartPosition = chunk.start
+            assembler.startTimeline(at: Double(chunk.start) / Self.sampleRate)
+        }
+        try await currentSocket.send(.data(SonioxPCMEncoder.encode(chunk.samples)))
+        try ensureCurrent(currentSocket)
+        streamPosition = chunk.end
+        unconfirmedAudio.append(chunk)
+    }
+
+    /// The receive loop can replace the socket while a send is suspended.
+    private func ensureCurrent(_ currentSocket: URLSessionWebSocketTask) throws {
+        guard socket === currentSocket else {
+            throw SonioxRetriableServerError(message: "连接已更换")
+        }
+    }
+
     private func openSocket() async throws -> URLSessionWebSocketTask {
-        guard let startRequestData else { throw SonioxRecognitionError.notStarted }
+        guard let configuration else { throw SonioxRecognitionError.notStarted }
+        let apiKey = try await apiKeyProvider()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else { throw SonioxRecognitionError.missingAPIKey }
+        let request = try SonioxStartRequestBuilder.make(
+            apiKey: apiKey,
+            configuration: configuration
+        )
+
         let socket = session.webSocketTask(with: Self.endpointURL)
         socket.resume()
+        let timeout = Task {
+            try await Task.sleep(for: Self.connectionTimeout)
+            socket.cancel(with: .goingAway, reason: nil)
+        }
+        defer { timeout.cancel() }
         do {
-            try await socket.send(
-                .string(String(decoding: startRequestData, as: UTF8.self))
-            )
+            try await socket.send(.string(String(decoding: request, as: UTF8.self)))
             return socket
         } catch {
             socket.cancel(with: .goingAway, reason: nil)
@@ -189,16 +299,54 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         }
     }
 
-    private func startReceiving(from socket: URLSessionWebSocketTask) {
-        receiveTask = Task { [weak self, socket] in
-            await self?.receiveMessages(from: socket)
+    private func use(_ newSocket: URLSessionWebSocketTask) {
+        socket = newSocket
+        streamPosition = nil
+        connectedAt = clock.now
+        lastPongAt = clock.now
+        receiveTask = Task { [weak self, newSocket] in
+            await self?.receiveMessages(from: newSocket)
+        }
+        pingTask?.cancel()
+        pingTask = Task { [weak self, newSocket] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.pingInterval)
+                guard !Task.isCancelled,
+                      await self?.checkConnection(newSocket) == true else { return }
+            }
         }
     }
 
-    private func receiveMessages(from socket: URLSessionWebSocketTask) async {
+    /// A Wi-Fi change can leave the socket open but dead for a long time.
+    private func checkConnection(_ currentSocket: URLSessionWebSocketTask) -> Bool {
+        guard !isFinished, socket === currentSocket, let lastPongAt else { return false }
+        if lastPongAt.duration(to: clock.now) > Self.pongTimeout {
+            Task {
+                try? await self.reconnect(
+                    after: SonioxRetriableServerError(message: "连接无响应"),
+                    failedSocket: currentSocket
+                )
+            }
+            return false
+        }
+        currentSocket.sendPing { [weak self] error in
+            guard error == nil else { return }
+            Task { [weak self] in await self?.recordPong(from: currentSocket) }
+        }
+        return true
+    }
+
+    private func recordPong(from currentSocket: URLSessionWebSocketTask) {
+        guard socket === currentSocket else { return }
+        lastPongAt = clock.now
+    }
+
+    private func receiveMessages(from currentSocket: URLSessionWebSocketTask) async {
         do {
             while !Task.isCancelled, !isFinished {
-                let message = try await socket.receive()
+                let message = try await currentSocket.receive()
+                // Audio behind late results from a replaced connection is sent again.
+                guard socket === currentSocket else { return }
                 let data: Data
                 switch message {
                 case let .data(value):
@@ -215,7 +363,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         } catch {
             guard !isFinished else { return }
             do {
-                try await reconnect(after: error, failedSocket: socket)
+                try await reconnect(after: error, failedSocket: currentSocket)
             } catch is CancellationError {
                 return
             } catch {
@@ -237,37 +385,24 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
             return
         }
         consecutiveReconnectAttempts = 0
+        if isInterrupted {
+            isInterrupted = false
+            continuation.yield(.started)
+        }
+        if let finalMilliseconds = response.finalAudioProcessedMilliseconds {
+            unconfirmedAudio.discard(
+                before: streamStartPosition
+                    + Int(finalMilliseconds / 1_000 * Self.sampleRate)
+            )
+        }
 
         for event in assembler.consume(response) {
-            switch event {
-            case let .provisional(id, text, startTime, endTime, provider):
-                continuation.yield(
-                    .provisional(
-                        id: id,
-                        text: text,
-                        startTime: startTime,
-                        endTime: endTime,
-                        provider: provider
-                    )
-                )
-            case let .final(id, text, startTime, endTime, speaker, provider):
-                continuation.yield(
-                    .final(
-                        id: id,
-                        text: text,
-                        startTime: startTime,
-                        endTime: endTime,
-                        speaker: speaker,
-                        provider: provider
-                    )
-                )
-            case let .bilingualProvisional(result):
-                continuation.yield(.bilingualProvisional(result))
-            case let .bilingualFinal(result):
-                continuation.yield(.bilingualFinal(result))
-            }
+            continuation.yield(event.recognitionEvent)
         }
         if response.finished == true {
+            guard isFinalizing else {
+                throw SonioxRetriableServerError(message: "服务端提前结束了连接")
+            }
             finishSuccessfully()
         }
     }
@@ -277,11 +412,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         failedSocket: URLSessionWebSocketTask?
     ) async throws {
         guard !isFinished else { throw CancellationError() }
-        if let currentSocket = socket,
-           let failedSocket,
-           currentSocket !== failedSocket {
-            return
-        }
+        if let currentSocket = socket, currentSocket !== failedSocket { return }
         if let reconnectTask {
             try await reconnectTask.value
             return
@@ -308,57 +439,57 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         }
     }
 
+    /// Retries until it succeeds or the session ends: the recording keeps running, so an
+    /// outage should only cost the captions it covers.
     private func performReconnect(lastErrorMessage: String) async throws {
-        var latestErrorMessage = lastErrorMessage
-        while consecutiveReconnectAttempts < SonioxReconnectPolicy.maximumAttempts {
+        if !isInterrupted {
+            isInterrupted = true
+            continuation.yield(.interrupted(message: lastErrorMessage))
+        }
+        while true {
             consecutiveReconnectAttempts += 1
-            let attempt = consecutiveReconnectAttempts
-            try Task.checkCancellation()
-            try await Task.sleep(
-                for: .milliseconds(
-                    SonioxReconnectPolicy.delayMilliseconds(forAttempt: attempt)
+            var delay = Duration.milliseconds(
+                SonioxReconnectPolicy.delayMilliseconds(
+                    forAttempt: consecutiveReconnectAttempts
                 )
             )
+            if let finalizationDeadline {
+                let remaining = clock.now.duration(to: finalizationDeadline)
+                guard remaining > .zero else { throw CancellationError() }
+                delay = min(delay, .seconds(1))
+            }
+            try await Task.sleep(for: delay)
+
+            let newSocket: URLSessionWebSocketTask
             do {
-                let newSocket = try await openSocket()
-                if let partial = assembler.finish() {
-                    continuation.yield(partial.recognitionEvent)
-                }
-                assembler = SonioxUtteranceAssembler(
-                    expectsTranslation: expectsTranslation,
-                    timeOffset: Double(sentSampleCount) / Self.sampleRate
-                )
-                socket = newSocket
-                startReceiving(from: newSocket)
-                continuation.yield(.started)
-                return
+                newSocket = try await openSocket()
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                latestErrorMessage = error.localizedDescription
+                try Task.checkCancellation()
+                continue
             }
+            guard !isFinished, !Task.isCancelled else {
+                newSocket.cancel(with: .goingAway, reason: nil)
+                throw CancellationError()
+            }
+            if let partial = assembler.finish() {
+                continuation.yield(partial.recognitionEvent)
+            }
+            assembler = SonioxUtteranceAssembler(expectsTranslation: expectsTranslation)
+            replayQueue = unconfirmedAudio.drain() + replayQueue
+            use(newSocket)
+            return
         }
-        throw SonioxRecognitionError.server(
-            "网络中断，自动重连 \(SonioxReconnectPolicy.maximumAttempts) 次仍失败：\(latestErrorMessage)"
-        )
     }
 
     private func finishSuccessfully() {
         guard !isFinished else { return }
-        isFinished = true
         if let final = assembler.finish() {
             continuation.yield(final.recognitionEvent)
         }
         continuation.yield(.finished)
-        continuation.finish()
-        audioContinuation?.finish()
-        audioContinuation = nil
-        audioSendTask?.cancel()
-        audioSendTask = nil
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        socket = nil
-        receiveTask = nil
+        close()
     }
 
     private func fail(_ message: String) {
@@ -367,12 +498,16 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
 
     private func fail(_ error: SonioxRecognitionError) {
         guard !isFinished else { return }
-        isFinished = true
         terminalError = error
         if let final = assembler.finish() {
             continuation.yield(final.recognitionEvent)
         }
         continuation.yield(.failed(message: error.localizedDescription))
+        close()
+    }
+
+    private func close() {
+        isFinished = true
         continuation.finish()
         audioContinuation?.finish()
         audioContinuation = nil
@@ -380,9 +515,13 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         audioSendTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
+        pingTask?.cancel()
+        pingTask = nil
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         receiveTask = nil
+        replayQueue.removeAll()
+        _ = unconfirmedAudio.drain()
     }
 }
 
@@ -392,9 +531,73 @@ private struct SonioxRetriableServerError: LocalizedError, Sendable {
     var errorDescription: String? { message }
 }
 
-enum SonioxReconnectPolicy {
-    static let maximumAttempts = 3
+struct SonioxAudioChunk: Equatable, Sendable {
+    var start: Int
+    var samples: [Float]
 
+    var end: Int { start + samples.count }
+}
+
+/// Audio that was sent but not yet turned into final text. It is sent again after a
+/// reconnect, so an interruption does not swallow the sentence being spoken.
+struct SonioxAudioHistory {
+    private let capacity: Int
+    private var chunks: [SonioxAudioChunk] = []
+    private var sampleCount = 0
+
+    init(capacity: Int) {
+        self.capacity = max(0, capacity)
+    }
+
+    mutating func append(_ chunk: SonioxAudioChunk) {
+        chunks.append(chunk)
+        sampleCount += chunk.samples.count
+        while sampleCount > capacity, !chunks.isEmpty {
+            sampleCount -= chunks.removeFirst().samples.count
+        }
+    }
+
+    mutating func discard(before position: Int) {
+        while let first = chunks.first, first.start < position {
+            if first.end <= position {
+                sampleCount -= chunks.removeFirst().samples.count
+            } else {
+                let excess = position - first.start
+                chunks[0] = SonioxAudioChunk(
+                    start: position,
+                    samples: Array(first.samples.dropFirst(excess))
+                )
+                sampleCount -= excess
+            }
+        }
+    }
+
+    mutating func drain() -> [SonioxAudioChunk] {
+        defer {
+            chunks.removeAll()
+            sampleCount = 0
+        }
+        return chunks
+    }
+}
+
+/// Soniox may drop clients that upload long bursts, so backlog is sent at a limited pace.
+enum SonioxCatchUpPolicy {
+    static let initialBurstSeconds = 5.0
+    static let maximumSpeed = 4.0
+
+    static func delaySeconds(sentSeconds: Double, elapsedSeconds: Double) -> Double {
+        max(0, (sentSeconds - initialBurstSeconds) / maximumSpeed - elapsedSeconds)
+    }
+}
+
+private extension Duration {
+    var timeInterval: Double {
+        Double(components.seconds) + Double(components.attoseconds) / 1e18
+    }
+}
+
+enum SonioxReconnectPolicy {
     static func shouldReconnect(errorType: String) -> Bool {
         switch errorType {
         case "service_unavailable", "request_timeout", "internal_error",
@@ -406,7 +609,7 @@ enum SonioxReconnectPolicy {
     }
 
     static func delayMilliseconds(forAttempt attempt: Int) -> Int {
-        1_000 * (1 << min(max(attempt - 1, 0), maximumAttempts - 1))
+        min(15_000, 1_000 * (1 << min(max(attempt - 1, 0), 4)))
     }
 }
 
@@ -635,9 +838,10 @@ enum SonioxAssembledEvent: Equatable {
 
 struct SonioxUtteranceAssembler {
     private static let softCommitMinimumDuration: TimeInterval = 12
+    private static let softCommitFallbackDuration: TimeInterval = 30
 
     private let expectsTranslation: Bool
-    private let timeOffset: TimeInterval
+    private var timeOffset: TimeInterval
     private var segmentID = UUID()
     private var finalSourceTokens: [SonioxToken] = []
     private var finalTranslationTokens: [SonioxToken] = []
@@ -646,6 +850,10 @@ struct SonioxUtteranceAssembler {
     init(expectsTranslation: Bool = false, timeOffset: TimeInterval = 0) {
         self.expectsTranslation = expectsTranslation
         self.timeOffset = max(0, timeOffset)
+    }
+
+    mutating func startTimeline(at offset: TimeInterval) {
+        timeOffset = max(0, offset)
     }
 
     mutating func consume(_ response: SonioxResponse) -> [SonioxAssembledEvent] {
@@ -808,8 +1016,24 @@ struct SonioxUtteranceAssembler {
             return false
         }
         guard expectsTranslation else { return true }
-        guard let translatedText = joinedText(finalTranslationTokens) else { return false }
-        return hasSentenceTerminator(translatedText)
+        guard let translatedText = joinedText(finalTranslationTokens),
+              hasSentenceTerminator(translatedText) else { return false }
+        // Translation tokens trail the source. Committing while a sentence is still
+        // untranslated would attach its translation to the next caption.
+        return sentenceCount(translatedText) >= sentenceCount(sourceText)
+            || times.end - times.start >= Self.softCommitFallbackDuration
+    }
+
+    private func sentenceCount(_ text: String) -> Int {
+        let characters = Array(text)
+        return characters.indices.filter { index in
+            if "。！？".contains(characters[index]) { return true }
+            guard ".!?".contains(characters[index]) else { return false }
+            // Skip decimals, versions and domains such as "3.5".
+            let next = index + 1
+            return next == characters.count || !characters[next].isLetter
+                && !characters[next].isNumber && !".!?".contains(characters[next])
+        }.count
     }
 
     private func hasSentenceTerminator(_ text: String) -> Bool {

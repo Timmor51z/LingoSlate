@@ -104,6 +104,8 @@ public struct BilingualRecognitionResult: Equatable, Sendable {
 
 public enum RecognitionEvent: Sendable {
     case started
+    /// The provider lost its connection and is retrying; audio capture should continue.
+    case interrupted(message: String)
     case provisional(
         id: UUID,
         text: String,

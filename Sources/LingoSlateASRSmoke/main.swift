@@ -172,6 +172,8 @@ struct LingoSlateASRSmoke {
                             result.translatedText ?? ""
                         )
                     )
+                case let .interrupted(message):
+                    print("INTERRUPTED: \(message)")
                 case let .failed(message):
                     print("FAILED: \(message)")
                 case .finished:

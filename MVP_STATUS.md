@@ -46,7 +46,7 @@
 - Inline English correction with immediate Chinese retranslation.
 - Non-blocking translation jobs that keep English subtitles live during translation preparation.
 - Bounded translation concurrency, completion deadlines, missing-segment retry, and a skip-post-class-optimization action.
-- Local post-class summary generation with Apple Foundation Models and a deterministic fallback.
+- Local post-class summary generation with a deterministic extractive summarizer.
 - Persisted overview, concepts, timestamped actions, and summary/full-transcript review views.
 - Missing-input-device preflight that prevents AVAudioEngine crashes on Macs without a microphone.
 - iPhone Continuity Camera microphone verified on a Mac mini at the app's 16 kHz capture rate.

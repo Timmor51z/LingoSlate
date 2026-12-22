@@ -51,6 +51,8 @@ public enum MicrophoneCaptureError: LocalizedError, Sendable {
 }
 
 public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
+    private static let outputSampleRate = 16_000.0
+
     public nonisolated let events: AsyncStream<AudioCaptureEvent>
     public nonisolated let recordingFrames: AsyncStream<AudioFrame>
 
@@ -61,6 +63,8 @@ public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
     private var configurationObserver: NSObjectProtocol?
     private var isRunning = false
     private var isFinished = false
+    private var isRestarting = false
+    private var inputDeviceID: AudioDeviceID?
     private let inputDeviceIsAvailable: @Sendable () -> Bool
     private let preferredDeviceUID: String?
     private var inputDeviceName: String?
@@ -127,11 +131,22 @@ public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
             throw MicrophoneCaptureError.permissionDenied
         }
 
+        // Permission can be granted long after the user cancelled.
+        guard !isFinished else { throw MicrophoneCaptureError.cancelled }
+        guard !isRunning else { return }
+
+        try startEngine(deviceUID: preferredDeviceUID)
+        lastDiagnostics = nil
+        isRunning = true
+        continuation.yield(.started(sampleRate: Self.outputSampleRate))
+    }
+
+    private func startEngine(deviceUID: String?) throws {
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
-        let selectedDevice = preferredDeviceUID.flatMap(CoreAudioInputDevices.device(forUID:))
+        let selectedDevice = deviceUID.flatMap(CoreAudioInputDevices.device(forUID:))
             ?? CoreAudioInputDevices.defaultDevice()
-        if preferredDeviceUID != nil, selectedDevice?.uid != preferredDeviceUID {
+        if deviceUID != nil, selectedDevice?.uid != deviceUID {
             throw MicrophoneCaptureError.unavailable
         }
         if let selectedDevice {
@@ -143,7 +158,7 @@ public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
         }
         guard let outputFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
-            sampleRate: 16_000,
+            sampleRate: Self.outputSampleRate,
             channels: 1,
             interleaved: false
         ), let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
@@ -154,7 +169,8 @@ public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
             converter: converter,
             outputFormat: outputFormat,
             continuation: continuation,
-            recordingContinuation: recordingContinuation
+            recordingContinuation: recordingContinuation,
+            counters: self.tapState?.diagnosticCounters ?? (0, 0, 0)
         )
         inputNode.installTap(
             onBus: 0,
@@ -172,44 +188,71 @@ public actor MicrophoneAudioCapture: RecordingAudioCaptureEngine {
             throw error
         }
 
-        self.audioEngine = engine
+        audioEngine = engine
         self.tapState = tapState
         let fallbackDevice = AVCaptureDevice.default(for: .audio)
+        inputDeviceID = selectedDevice?.id
         inputDeviceName = selectedDevice?.name ?? fallbackDevice?.localizedName
         inputDeviceUID = selectedDevice?.uid ?? fallbackDevice?.uniqueID
         inputSampleRate = inputFormat.sampleRate
-        lastDiagnostics = nil
+        // The engine must not be torn down inside its own notification, so hop to the actor.
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: nil
-        ) { [continuation, inputNode, selectedDevice, tapState] _ in
-            let currentDeviceID = CoreAudioInputDevices.currentDeviceID(for: inputNode)
-            guard MicrophoneRouteChangePolicy.shouldFailCapture(
-                expectedDeviceID: selectedDevice?.id,
-                currentDeviceID: currentDeviceID
-            ) else { return }
-            tapState.recordRouteChange()
-            continuation.yield(
-                .failed(message: "麦克风设备发生变化，请重新开始课堂")
-            )
+        ) { [weak self] _ in
+            Task { await self?.handleConfigurationChange() }
         }
-        isRunning = true
-        continuation.yield(.started(sampleRate: outputFormat.sampleRate))
     }
 
-    public func stop() async {
-        guard !isFinished else { return }
+    private func stopEngine() {
         if let configurationObserver {
             NotificationCenter.default.removeObserver(configurationObserver)
             self.configurationObserver = nil
         }
-        if isRunning {
-            audioEngine?.inputNode.removeTap(onBus: 0)
-            audioEngine?.stop()
-        }
-        lastDiagnostics = makeDiagnostics()
+        audioEngine?.inputNode.removeTap(onBus: 0)
+        audioEngine?.stop()
         audioEngine = nil
+    }
+
+    /// AVAudioEngine stops itself when the hardware sample rate or channel count changes,
+    /// for example when a Bluetooth headset switches profile. Restart it, or say so.
+    private func handleConfigurationChange() async {
+        guard isRunning, !isFinished, !isRestarting, let audioEngine else { return }
+        let currentDeviceID = CoreAudioInputDevices.currentDeviceID(for: audioEngine.inputNode)
+        if MicrophoneRouteChangePolicy.shouldFailCapture(
+            expectedDeviceID: inputDeviceID,
+            currentDeviceID: currentDeviceID
+        ) {
+            tapState?.recordRouteChange()
+            continuation.yield(.failed(message: "麦克风设备发生变化，请重新开始课堂"))
+            return
+        }
+        // Starting an engine also posts this notification while it keeps running.
+        guard !audioEngine.isRunning else { return }
+
+        isRestarting = true
+        defer { isRestarting = false }
+        tapState?.recordRouteChange()
+        let deviceUID = inputDeviceUID
+        for delay in MicrophoneRouteChangePolicy.restartDelaysMilliseconds {
+            stopEngine()
+            try? await Task.sleep(for: .milliseconds(delay))
+            guard isRunning, !isFinished else { return }
+            guard (try? startEngine(deviceUID: deviceUID)) != nil else { continue }
+            // start() can succeed and the engine still stop again while the route settles.
+            try? await Task.sleep(for: .milliseconds(300))
+            guard isRunning, !isFinished else { return }
+            if self.audioEngine?.isRunning == true { return }
+        }
+        stopEngine()
+        continuation.yield(.failed(message: "麦克风音频中断且无法自动恢复，请重新开始课堂"))
+    }
+
+    public func stop() async {
+        guard !isFinished else { return }
+        stopEngine()
+        lastDiagnostics = makeDiagnostics()
         tapState = nil
         isRunning = false
         isFinished = true
@@ -374,6 +417,8 @@ private enum CoreAudioInputDevices {
 }
 
 enum MicrophoneRouteChangePolicy {
+    static let restartDelaysMilliseconds = [100, 300, 700, 1_500, 3_000]
+
     static func shouldFailCapture(
         expectedDeviceID: AudioDeviceID?,
         currentDeviceID: AudioDeviceID?
@@ -398,12 +443,16 @@ private final class TapState: @unchecked Sendable {
         converter: AVAudioConverter,
         outputFormat: AVAudioFormat,
         continuation: AsyncStream<AudioCaptureEvent>.Continuation,
-        recordingContinuation: AsyncStream<AudioFrame>.Continuation
+        recordingContinuation: AsyncStream<AudioFrame>.Continuation,
+        counters: (Int, Int, Int)
     ) {
         self.converter = converter
         self.outputFormat = outputFormat
         self.continuation = continuation
         self.recordingContinuation = recordingContinuation
+        recognitionDroppedFrameCount = counters.0
+        recordingDroppedFrameCount = counters.1
+        routeChangeCount = counters.2
     }
 
     var diagnosticCounters: (Int, Int, Int) {

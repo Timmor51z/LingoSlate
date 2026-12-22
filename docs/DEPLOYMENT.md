@@ -60,7 +60,7 @@ swift package resolve
 swift test --disable-sandbox
 ```
 
-Build the development application bundle:
+Build the application bundle. It is a release build; set `CONFIGURATION=debug` for debugging only, because debug builds use far more CPU and battery during a class:
 
 ```bash
 ./scripts/build-macos-app.sh
@@ -70,7 +70,7 @@ open .build/LingoSlate.app
 The script:
 
 1. Builds the `LingoSlateMac` Swift package product.
-2. Builds or locates the MLX Metal library.
+2. Builds or locates the MLX Metal library, or skips it on Intel Macs and without the Metal Toolchain. High accuracy mode does not work without it.
 3. Generates the macOS icon set.
 4. Creates `.build/LingoSlate.app`.
 5. Applies an ad-hoc local signature.

@@ -312,9 +312,81 @@ final class SonioxRecognitionEngineTests: XCTestCase {
             )
         )
         XCTAssertEqual(
-            (1...4).map(SonioxReconnectPolicy.delayMilliseconds(forAttempt:)),
-            [1_000, 2_000, 4_000, 4_000]
+            [1, 2, 3, 4, 5, 60].map(SonioxReconnectPolicy.delayMilliseconds(forAttempt:)),
+            [1_000, 2_000, 4_000, 8_000, 15_000, 15_000]
         )
+    }
+
+    func testAudioHistoryKeepsOnlyUnconfirmedAudio() {
+        var history = SonioxAudioHistory(capacity: 6)
+        history.append(SonioxAudioChunk(start: 0, samples: [0, 1, 2, 3]))
+        history.append(SonioxAudioChunk(start: 4, samples: [4, 5]))
+        history.discard(before: 2)
+
+        XCTAssertEqual(history.drain(), [
+            SonioxAudioChunk(start: 2, samples: [2, 3]),
+            SonioxAudioChunk(start: 4, samples: [4, 5]),
+        ])
+        XCTAssertTrue(history.drain().isEmpty)
+    }
+
+    func testAudioHistoryDropsOldestAudioBeyondCapacity() {
+        var history = SonioxAudioHistory(capacity: 4)
+        history.append(SonioxAudioChunk(start: 0, samples: [0, 1]))
+        history.append(SonioxAudioChunk(start: 2, samples: [2, 3]))
+        history.append(SonioxAudioChunk(start: 4, samples: [4, 5]))
+
+        XCTAssertEqual(history.drain().map(\.start), [2, 4])
+    }
+
+    func testCatchUpPolicyDelaysOnlyLongBursts() {
+        XCTAssertEqual(
+            SonioxCatchUpPolicy.delaySeconds(sentSeconds: 60, elapsedSeconds: 60),
+            0
+        )
+        XCTAssertEqual(
+            SonioxCatchUpPolicy.delaySeconds(sentSeconds: 5, elapsedSeconds: 0),
+            0
+        )
+        XCTAssertEqual(
+            SonioxCatchUpPolicy.delaySeconds(sentSeconds: 25, elapsedSeconds: 1),
+            4,
+            accuracy: 0.001
+        )
+    }
+
+    func testSoftCommitWaitsForTheTranslationOfEverySentence() {
+        var assembler = SonioxUtteranceAssembler(expectsTranslation: true)
+        let first = assembler.consume(
+            SonioxResponse(
+                tokens: [
+                    token("Version 3.5 is out.", start: 0, end: 6_000, isFinal: true),
+                    token(" Please upgrade.", start: 6_000, end: 13_000, isFinal: true),
+                    token(
+                        "3.5 版已发布。",
+                        isFinal: true,
+                        translationStatus: "translation"
+                    ),
+                ]
+            )
+        )
+        XCTAssertFalse(first.contains { event in
+            if case .bilingualFinal = event { return true }
+            return false
+        })
+
+        let second = assembler.consume(
+            SonioxResponse(
+                tokens: [
+                    token("请升级。", isFinal: true, translationStatus: "translation"),
+                ]
+            )
+        )
+        guard case let .bilingualFinal(result) = second.first else {
+            return XCTFail("Expected a soft commit once the translation caught up")
+        }
+        XCTAssertEqual(result.sourceText, "Version 3.5 is out. Please upgrade.")
+        XCTAssertEqual(result.translatedText, "3.5 版已发布。请升级。")
     }
 
     func testAssemblerKeepsTimelineContinuousAfterReconnect() throws {

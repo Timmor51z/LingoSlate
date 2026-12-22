@@ -18,11 +18,18 @@ final class TranscriptCorrectionStore {
 
     func approvedTerms(for course: Course) -> [GlossaryTerm] {
         let key = contextKey(for: course)
-        return corrections.filter { $0.contextKey == key }.map { correction in
-            GlossaryTerm(
-                source: correction.corrected,
-                target: correction.corrected,
-                aliases: [correction.heard],
+        // Entries hold the full edited sentences. Only the misheard phrase is reusable, so
+        // extract it on read; this also repairs entries saved by earlier versions.
+        return corrections.filter { $0.contextKey == key }.compactMap { correction in
+            guard let phrase = TranscriptCorrectionLearner.learnablePhrase(
+                heard: correction.heard,
+                corrected: correction.corrected,
+                courseTerms: course.recognitionTerms ?? []
+            ) else { return nil }
+            return GlossaryTerm(
+                source: phrase.corrected,
+                target: phrase.corrected,
+                aliases: [phrase.heard],
                 origin: .user,
                 confidence: 1,
                 isApproved: true
