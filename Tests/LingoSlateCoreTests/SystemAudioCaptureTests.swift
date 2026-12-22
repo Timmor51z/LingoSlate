@@ -1,3 +1,4 @@
+import LingoSlateCore
 import XCTest
 @testable import LingoSlateAudio
 
@@ -26,5 +27,38 @@ final class SystemAudioCaptureTests: XCTestCase {
 
         timeline.append(seconds: 5.5)
         XCTAssertEqual(timeline.missingSeconds(at: 115), 0)
+    }
+
+    /// Needs an output device, and shows a permission prompt on a normal Mac.
+    func testCapturesTheOutputDeviceInRealTime() async throws {
+        guard ProcessInfo.processInfo.environment["LINGOSLATE_SYSTEM_AUDIO_TEST"] == "1" else {
+            throw XCTSkip("Set LINGOSLATE_SYSTEM_AUDIO_TEST=1 to use the real audio device")
+        }
+        let capture = SystemAudioCapture(includesMicrophone: false)
+        let recorder = Task { () -> (seconds: Double, peak: Float) in
+            var seconds = 0.0
+            var peak: Float = 0
+            for await frame in capture.recordingFrames {
+                seconds += Double(frame.samples.count) / frame.sampleRate
+                peak = max(peak, frame.samples.map(abs).max() ?? 0)
+            }
+            return (seconds, peak)
+        }
+        do {
+            try await capture.start()
+        } catch SystemAudioCaptureError.noOutputDevice {
+            throw XCTSkip("This Mac has no output device")
+        }
+        let player = Process()
+        player.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
+        player.arguments = ["/System/Library/Sounds/Submarine.aiff"]
+        try? player.run()
+        try await Task.sleep(for: .seconds(5))
+        let diagnostics = await capture.captureDiagnostics()
+        await capture.stop()
+        let result = await recorder.value
+
+        print("system audio:", result, String(describing: diagnostics))
+        XCTAssertEqual(result.seconds, 5, accuracy: 1.6)
     }
 }

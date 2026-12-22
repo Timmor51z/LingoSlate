@@ -28,6 +28,7 @@ jobs:
       - name: Test
         run: swift test --disable-sandbox
         env:
+          LINGOSLATE_SYSTEM_AUDIO_TEST: "1"
           LINGOSLATE_FLOATING_SNAPSHOT: ${{ runner.temp }}/floating-captions.png
       - uses: actions/upload-artifact@v4
         with:
