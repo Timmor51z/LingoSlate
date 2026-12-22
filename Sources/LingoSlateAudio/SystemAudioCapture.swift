@@ -44,6 +44,7 @@ public actor SystemAudioCapture: RecordingAudioCaptureEngine {
     private var reconnectFailures = 0
     private var isRunning = false
     private var isFinished = false
+    private var isConnecting = false
     private var lastDiagnostics: AudioCaptureDiagnostics?
 
     public init(includesMicrophone: Bool, microphoneUID: String? = nil) {
@@ -73,9 +74,9 @@ public actor SystemAudioCapture: RecordingAudioCaptureEngine {
     }
 
     public func start() async throws {
-        guard !isRunning else { return }
+        guard !isRunning, !isConnecting else { return }
         guard !isFinished else { throw MicrophoneCaptureError.cancelled }
-        try connect()
+        try await connect()
         isRunning = true
         continuation.yield(.started(sampleRate: Self.outputSampleRate))
         monitorTask = Task { [weak self] in
@@ -93,8 +94,7 @@ public actor SystemAudioCapture: RecordingAudioCaptureEngine {
         isRunning = false
         monitorTask?.cancel()
         monitorTask = nil
-        tap?.stop()
-        tap = nil
+        disconnect()
         continuation.yield(.stopped)
         continuation.finish()
         recordingContinuation.finish()
@@ -104,20 +104,57 @@ public actor SystemAudioCapture: RecordingAudioCaptureEngine {
         lastDiagnostics ?? makeDiagnostics()
     }
 
-    private func connect() throws {
+    private func connect() async throws {
+        isConnecting = true
+        defer { isConnecting = false }
         let route = try SystemAudioRoute.current(
             includesMicrophone: includesMicrophone,
             microphoneUID: microphoneUID
         )
-        tap = try SystemAudioTap(route: route, sink: sink)
+        let tap = try await Self.makeTap(route: route, sink: sink)
+        guard !isFinished else {
+            Self.stopInBackground(tap)
+            throw MicrophoneCaptureError.cancelled
+        }
+        self.tap = tap
         self.route = route
+        sink.begin()
         connectedAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    private func disconnect() {
+        if let tap { Self.stopInBackground(tap) }
+        tap = nil
+    }
+
+    /// Core Audio blocks until the user answers the permission prompt, so it runs on a
+    /// background thread and cancelling does not wait for the answer.
+    private static func makeTap(
+        route: SystemAudioRoute,
+        sink: SystemAudioSink
+    ) async throws -> SystemAudioTap {
+        let taps = AsyncThrowingStream<SystemAudioTap, Error> { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    continuation.yield(try SystemAudioTap(route: route, sink: sink))
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+        }
+        for try await tap in taps { return tap }
+        throw CancellationError()
+    }
+
+    private static func stopInBackground(_ tap: SystemAudioTap) {
+        DispatchQueue.global(qos: .userInitiated).async { tap.stop() }
     }
 
     /// Headphones that connect, disconnect or switch to call quality change the device or its
     /// sample rate, and the tap has to be created again.
-    private func monitor() {
-        guard isRunning, !isFinished else { return }
+    private func monitor() async {
+        guard isRunning, !isFinished, !isConnecting else { return }
         sink.fillSilence()
         let now = ProcessInfo.processInfo.systemUptime
         let current = try? SystemAudioRoute.current(
@@ -128,12 +165,12 @@ public actor SystemAudioCapture: RecordingAudioCaptureEngine {
             && now - connectedAt > Self.minimumReconnectInterval
         guard tap == nil || current != route || isStalled else { return }
 
-        tap?.stop()
-        tap = nil
+        disconnect()
         do {
-            try connect()
+            try await connect()
             reconnectFailures = 0
         } catch {
+            guard !isFinished else { return }
             reconnectFailures += 1
             if reconnectFailures == Self.maximumReconnectFailures {
                 continuation.yield(.failed(message: error.localizedDescription))
@@ -155,8 +192,8 @@ public actor SystemAudioCapture: RecordingAudioCaptureEngine {
     }
 }
 
-struct SystemAudioRoute: Equatable {
-    struct Device: Equatable {
+struct SystemAudioRoute: Equatable, Sendable {
+    struct Device: Equatable, Sendable {
         var uid: String
         var name: String
         var sampleRate: Double
@@ -200,6 +237,7 @@ struct SystemAudioRoute: Equatable {
 
 /// Owns the Core Audio objects. A tap only delivers audio inside an aggregate device.
 private final class SystemAudioTap: @unchecked Sendable {
+    private let lock = NSLock()
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procedureID: AudioDeviceIOProcID?
@@ -213,7 +251,12 @@ private final class SystemAudioTap: @unchecked Sendable {
         }
     }
 
+    /// Covers a tap that was finished after the user had already cancelled.
+    deinit { stop() }
+
     func stop() {
+        lock.lock()
+        defer { lock.unlock() }
         if aggregateID != kAudioObjectUnknown {
             if let procedureID {
                 AudioDeviceStop(aggregateID, procedureID)
@@ -329,6 +372,12 @@ private final class SystemAudioSink: @unchecked Sendable {
             recordingSampleRate = newState.recordingSampleRate
             tapState = newState
             self.format = format
+        }
+    }
+
+    /// Call once audio is running, so waiting for permission is not recorded as silence.
+    func begin() {
+        queue.sync {
             let now = ProcessInfo.processInfo.systemUptime
             timeline = timeline ?? CaptureTimeline(startedAt: now)
             lastBufferAt = now

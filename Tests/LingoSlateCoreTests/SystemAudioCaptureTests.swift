@@ -44,11 +44,14 @@ final class SystemAudioCaptureTests: XCTestCase {
             }
             return (seconds, peak)
         }
+        let clock = ContinuousClock()
+        let requestedAt = clock.now
         do {
             try await capture.start()
         } catch SystemAudioCaptureError.noOutputDevice {
             throw XCTSkip("This Mac has no output device")
         }
+        let startedAt = clock.now
         let player = Process()
         player.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
         player.arguments = ["/System/Library/Sounds/Submarine.aiff"]
@@ -58,7 +61,11 @@ final class SystemAudioCaptureTests: XCTestCase {
         await capture.stop()
         let result = await recorder.value
 
-        print("system audio:", result, String(describing: diagnostics))
+        print(
+            "system audio:", result, String(describing: diagnostics),
+            "start took", requestedAt.duration(to: startedAt),
+            "capture took", startedAt.duration(to: clock.now)
+        )
         XCTAssertEqual(result.seconds, 5, accuracy: 1.6)
     }
 }

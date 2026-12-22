@@ -589,6 +589,9 @@ final class AppModel: ObservableObject {
                 }
                 try await engine.start(configuration: recognitionConfiguration)
                 try Task.checkCancellation()
+                if self.audioSource != .microphone {
+                    self.statusMessage = "正在连接电脑声音，首次使用请在弹窗中点“允许”"
+                }
                 try await capture.start()
                 try Task.checkCancellation()
             } catch is CancellationError {
