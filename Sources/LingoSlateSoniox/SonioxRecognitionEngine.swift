@@ -30,7 +30,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
 
     public nonisolated let events: AsyncStream<RecognitionEvent>
 
-    private static let endpointURL = URL(
+    static let defaultEndpointURL = URL(
         string: "wss://stt-rt.soniox.com/transcribe-websocket"
     )!
     fileprivate static let sampleRate = 16_000.0
@@ -45,6 +45,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
 
     private let apiKeyProvider: APIKeyProvider
     private let session: URLSession
+    private let endpointURL: URL
     private let clock = ContinuousClock()
     private let continuation: AsyncStream<RecognitionEvent>.Continuation
     private var configuration: RecognitionConfiguration?
@@ -88,6 +89,18 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         apiKeyProvider: @escaping APIKeyProvider,
         session: URLSession = .shared
     ) {
+        self.init(
+            apiKeyProvider: apiKeyProvider,
+            session: session,
+            endpointURL: Self.defaultEndpointURL
+        )
+    }
+
+    init(
+        apiKeyProvider: @escaping APIKeyProvider,
+        session: URLSession,
+        endpointURL: URL
+    ) {
         let pair = AsyncStream<RecognitionEvent>.makeStream(
             bufferingPolicy: .bufferingNewest(256)
         )
@@ -95,6 +108,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         continuation = pair.continuation
         self.apiKeyProvider = apiKeyProvider
         self.session = session
+        self.endpointURL = endpointURL
     }
 
     public func start(configuration: RecognitionConfiguration) async throws {
@@ -285,7 +299,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         let startRequest = try SonioxStartRequestBuilder.make(configuration: configuration)
 
         // Soniox refuses keys sent in the start request from 15 January 2027.
-        var request = URLRequest(url: Self.endpointURL)
+        var request = URLRequest(url: endpointURL)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         let socket = session.webSocketTask(with: request)
         socket.resume()
