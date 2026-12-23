@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Starts a packaged app away from the build folder, quits it, and fails if it crashed.
-# Usage: smoke-test-app.sh LingoSlate-macOS-Intel.zip
+# Usage: smoke-test-app.sh LingoSlate-macOS-<chip>.zip
 
 set -euo pipefail
 

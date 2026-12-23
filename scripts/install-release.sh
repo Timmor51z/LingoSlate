@@ -1,19 +1,27 @@
 #!/bin/zsh
-# 安装编译好的 LingoSlate（Intel Mac，macOS 15 或更新）
+# 安装编译好的 LingoSlate（Apple 芯片或 Intel Mac，macOS 15 或更新）
 # 用法：curl -fsSL https://github.com/Timmor51z/LingoSlate/releases/download/<版本>/install.sh | zsh
 
 set -euo pipefail
 
 TAG="@TAG@"
-SHA256="@SHA256@"
-URL="https://github.com/Timmor51z/LingoSlate/releases/download/$TAG/LingoSlate-macOS-Intel.zip"
+BASE_URL="https://github.com/Timmor51z/LingoSlate/releases/download/$TAG"
 APP_DEST="$HOME/Applications/LingoSlate.app"
 APP_BACKUP="$HOME/Applications/LingoSlate-previous.app"
 
 fail() { print -u2 -P "%F{red}✗ $1%f"; exit 1; }
 
 [[ "$(uname -s)" == "Darwin" ]] || fail "只能在 Mac 上安装"
-[[ "$(uname -m)" == "x86_64" ]] || fail "这个安装包只适用于 Intel Mac"
+# uname 在 Rosetta 终端里会报 x86_64，所以直接问硬件
+if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" == "1" ]]; then
+    CHIP="Apple 芯片"
+    PACKAGE="LingoSlate-macOS-AppleSilicon.zip"
+    SHA256="@SHA256_APPLE_SILICON@"
+else
+    CHIP="Intel"
+    PACKAGE="LingoSlate-macOS-Intel.zip"
+    SHA256="@SHA256_INTEL@"
+fi
 MACOS_VERSION="$(sw_vers -productVersion)"
 (( ${MACOS_VERSION%%.*} >= 15 )) || fail "需要 macOS 15 或更新，当前是 $MACOS_VERSION"
 if pgrep -x LingoSlate >/dev/null; then
@@ -22,8 +30,8 @@ fi
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
-print "正在下载 LingoSlate $TAG"
-curl -fL --progress-bar "$URL" -o "$WORK_DIR/LingoSlate.zip"
+print "正在下载 LingoSlate $TAG（$CHIP）"
+curl -fL --progress-bar "$BASE_URL/$PACKAGE" -o "$WORK_DIR/LingoSlate.zip"
 [[ "$(shasum -a 256 "$WORK_DIR/LingoSlate.zip" | awk '{print $1}')" == "$SHA256" ]] \
     || fail "下载的文件校验不一致，没有安装"
 ditto -x -k "$WORK_DIR/LingoSlate.zip" "$WORK_DIR"

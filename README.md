@@ -41,7 +41,7 @@ Local modes keep classroom audio, transcription, translation, summaries, and ses
 
 ## Requirements
 
-- Apple Silicon Mac recommended.
+- Apple Silicon or Intel Mac. High accuracy mode needs Apple Silicon.
 - macOS 15 or later.
 - Xcode 26 or later with Swift 6.2.
 - Xcode Metal Toolchain for TranslateGemma/MLX builds.

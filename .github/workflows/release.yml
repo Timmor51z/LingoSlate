@@ -1,31 +1,32 @@
 name: Release
 
-# A tag such as v0.2.0-beta.1 publishes an Intel build. Creating the release on GitHub also
-# creates the tag; the files are then added to that release.
+# A tag such as v0.2.0-beta.2 publishes builds for Apple Silicon and Intel, once both have
+# started successfully. Creating the release on GitHub also creates the tag; the files are then
+# added to that release.
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  intel-app:
-    runs-on: macos-26-intel
-    timeout-minutes: 90
+  app:
+    uses: ./.github/workflows/build-app.yml
+
+  publish:
+    needs: app
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-      - run: swift package resolve
-      - run: ./scripts/build-macos-app.sh
-      - name: Package
-        run: |
-          mkdir dist
-          ditto -c -k --keepParent .build/LingoSlate.app dist/LingoSlate-macOS-Intel.zip
-          HASH="$(shasum -a 256 dist/LingoSlate-macOS-Intel.zip | awk '{print $1}')"
-          sed -e "s/@TAG@/$GITHUB_REF_NAME/" -e "s/@SHA256@/$HASH/" \
-            scripts/install-release.sh > dist/install.sh
-          echo "$HASH"
-      - run: ./scripts/smoke-test-app.sh dist/LingoSlate-macOS-Intel.zip
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: app-*
+          path: dist
+          merge-multiple: true
+      - run: ./scripts/make-installer.sh "$GITHUB_REF_NAME" dist
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -35,4 +36,4 @@ jobs:
               --title "LingoSlate $GITHUB_REF_NAME" --notes ""
           fi
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          gh release edit "$GITHUB_REF_NAME" --notes "Test build for Intel Macs with macOS 15 or later. It is not notarized. High accuracy mode does not work on Intel. Install: \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh | zsh\`"
+          gh release edit "$GITHUB_REF_NAME" --notes "Test build for Macs with Apple Silicon or Intel and macOS 15 or later. It is not notarized. High accuracy mode needs Apple Silicon. Install: \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh | zsh\`"
