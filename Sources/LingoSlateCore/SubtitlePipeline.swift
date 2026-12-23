@@ -169,7 +169,11 @@ public actor SubtitlePipeline {
         shouldScheduleLocalTranslation: Bool
     ) {
         translationPhase = .live
-        provisionalSegment = nil
+        // Audio from an outage is transcribed late, while newer speech is already on screen.
+        if let provisionalSegment, provisionalSegment.id == incomingSegment.id
+            || provisionalSegment.startTime < incomingSegment.endTime {
+            self.provisionalSegment = nil
+        }
         var segment = incomingSegment
         markTranslationEligibility(&segment)
         upsertFinalSegment(segment)

@@ -76,7 +76,7 @@ CI has no microphone, no headphones, and nobody to answer permission prompts, an
 | Check | Expected result |
 | --- | --- |
 | Record for two minutes with the microphone and stop | The recording is as long as the session; no dropped audio in the status bar |
-| Turn off Wi-Fi for 30 seconds while recording with Soniox | The status bar reports reconnecting and then the recovery; captions for the gap appear; the recording is complete |
+| Turn off Wi-Fi for 30 seconds while recording with Soniox, once with the microphone and once with **电脑声音** | The status bar reports reconnecting and then the recovery; new captions are at most a few seconds late; captions for the gap appear; the recording is complete |
 | Press Cmd+Q while recording | The app quits within a minute; History has the full recording without an interruption notice |
 | Play a video with **电脑声音** and headphones; unplug and reconnect them | macOS asks for permission once; captions appear and continue after the change |
 | Press ⇧⌘M during a session | The strip stays above a full-screen app, can be moved, and returns to the main window |

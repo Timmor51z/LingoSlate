@@ -31,8 +31,8 @@ final class AppModel: ObservableObject {
         didSet {
             guard oldValue != processingMode else { return }
             settingsDefaults.set(processingMode.rawValue, forKey: Self.processingModeKey)
-            if processingMode == .soniox, !sonioxCredentialStore.hasAPIKey {
-                statusMessage = "请先在设置中配置 Soniox API Key"
+            if processingMode == .soniox, !isLoadingAPIKey, !sonioxCredentialStore.hasAPIKey {
+                statusMessage = Self.missingAPIKeyMessage
             }
             Task { [weak self] in
                 guard let self else { return }
@@ -73,6 +73,8 @@ final class AppModel: ObservableObject {
         }
     }
     @Published private(set) var isTestingMicrophone = false
+    /// macOS may be asking the user to allow access to the Keychain.
+    @Published private(set) var isLoadingAPIKey = false
 
     /// Set when this Mac or this build cannot run High accuracy.
     let highAccuracyUnavailableReason: String?
@@ -141,6 +143,7 @@ final class AppModel: ObservableObject {
     private static let levelRefreshInterval: TimeInterval = 0.25
     private static let checkpointInterval = Duration.seconds(15)
     private static let terminationTimeout = Duration.seconds(60)
+    private static let missingAPIKeyMessage = "请先在设置中配置 Soniox API Key"
     private static let sleepSessionIDKey = "lingoslate.active-session-sleep-id.v1"
     private static let sleepStartedAtKey = "lingoslate.active-session-sleep-started-at.v1"
     private static let sleepAutoStopInterval: TimeInterval = 10 * 60
@@ -214,21 +217,54 @@ final class AppModel: ObservableObject {
         sessionStore = SessionStore(directoryURL: sessionDirectoryURL)
         if let storedMode = settingsDefaults.string(forKey: Self.processingModeKey)
             .flatMap(ProcessingMode.init(rawValue:)) {
-            if storedMode == .highAccuracy, let highAccuracyUnavailableReason {
-                // Audio that stayed on this Mac must not go to the cloud unless the user has
-                // set that up.
-                let usesSoniox = self.sonioxCredentialStore.hasAPIKey
-                processingMode = usesSoniox ? .soniox : .local
-                settingsDefaults.set(processingMode.rawValue, forKey: Self.processingModeKey)
-                statusMessage = "\(highAccuracyUnavailableReason)，"
-                    + "已改用“\(usesSoniox ? "Soniox" : "省电")”"
-            } else {
-                processingMode = storedMode
-            }
+            processingMode = storedMode == .highAccuracy && highAccuracyUnavailableReason != nil
+                ? .local
+                : storedMode
+        }
+        if self.sonioxCredentialStore.isLoading {
+            loadAPIKey()
+        } else {
+            replaceUnavailableHighAccuracy()
         }
         Task { [weak self] in
             await self?.recoverInterruptedSessions()
         }
+    }
+
+    private func loadAPIKey() {
+        isLoadingAPIKey = true
+        let store = sonioxCredentialStore
+        let waitingMessage = "正在等待钥匙串授权，请在系统弹窗中点“允许”"
+        let notice = Task { [weak self] in
+            try await Task.sleep(for: .seconds(1))
+            guard let self, self.processingMode == .soniox, self.lifecycleState == .idle else {
+                return
+            }
+            self.statusMessage = waitingMessage
+        }
+        Task { [weak self] in
+            await store.waitUntilLoaded()
+            notice.cancel()
+            guard let self else { return }
+            self.isLoadingAPIKey = false
+            if self.statusMessage == waitingMessage {
+                self.statusMessage = store.hasAPIKey ? "就绪" : Self.missingAPIKeyMessage
+            }
+            self.replaceUnavailableHighAccuracy()
+        }
+    }
+
+    /// Audio that stayed on this Mac must not go to the cloud unless the user has set that up.
+    private func replaceUnavailableHighAccuracy() {
+        guard let highAccuracyUnavailableReason,
+              settingsDefaults.string(forKey: Self.processingModeKey)
+                == ProcessingMode.highAccuracy.rawValue,
+              lifecycleState == .idle else { return }
+        let usesSoniox = sonioxCredentialStore.hasAPIKey
+        processingMode = usesSoniox ? .soniox : .local
+        settingsDefaults.set(processingMode.rawValue, forKey: Self.processingModeKey)
+        statusMessage = "\(highAccuracyUnavailableReason)，"
+            + "已改用“\(usesSoniox ? "Soniox" : "省电")”"
     }
 
     private static func sessionDirectory(
@@ -335,13 +371,10 @@ final class AppModel: ObservableObject {
         lifecycleState == .idle
             && !isWarmingUp
             && !isTestingMicrophone
+            && !(processingMode == .soniox && isLoadingAPIKey)
     }
 
-    var canWarmUp: Bool {
-        lifecycleState == .idle
-            && !isWarmingUp
-            && !isTestingMicrophone
-    }
+    var canWarmUp: Bool { canStart }
 
     var isCourseWarm: Bool {
         if processingMode == .soniox {
@@ -611,7 +644,7 @@ final class AppModel: ObservableObject {
                 try await engine.start(configuration: recognitionConfiguration)
                 try Task.checkCancellation()
                 if self.audioSource != .microphone {
-                    self.statusMessage = "正在连接电脑声音，首次使用请在弹窗中点“允许”"
+                    self.statusMessage = self.captureConnectionMessage
                 }
                 try await capture.start()
                 try Task.checkCancellation()
@@ -657,6 +690,7 @@ final class AppModel: ObservableObject {
         guard FileManager.default.fileExists(atPath: audioURL.path) else {
             throw SessionRetranscriptionError.noRecording
         }
+        await sonioxCredentialStore.waitUntilLoaded()
         let course = session.configuration.course
         let configuration = makeRecognitionConfiguration(
             course: course,
@@ -1168,16 +1202,29 @@ final class AppModel: ObservableObject {
     }
 
     private func receiveRecognitionStarted() {
+        let wasInterrupted = hasCaptionProblem
         hasCaptionProblem = false
         finalizationInterruption = nil
         guard !isStoppingSession, lifecycleState != .finalizing else { return }
-        if processingMode == .soniox, lifecycleState == .running {
-            statusMessage = "Soniox 网络已恢复，正在云端转写与翻译"
+        if lifecycleState == .running {
+            if wasInterrupted { statusMessage = "Soniox 网络已恢复，正在云端转写与翻译" }
             return
         }
-        statusMessage = processingMode == .soniox
-            ? "Soniox 双语服务已就绪，正在连接麦克风"
-            : "模型已就绪，正在连接麦克风"
+        statusMessage = (processingMode == .soniox ? "Soniox 双语服务已就绪，" : "模型已就绪，")
+            + captureConnectionMessage
+    }
+
+    private var captureConnectionMessage: String {
+        switch audioSource {
+        case .microphone: "正在连接麦克风"
+        case .systemAudio: "正在连接电脑声音，首次使用请在弹窗中点“允许”"
+        case .mixed: "正在连接电脑声音和麦克风，首次使用请在弹窗中点“允许”"
+        }
+    }
+
+    /// Stops when the class ends, although the last captions are still being finished.
+    func elapsedTime(at date: Date) -> TimeInterval? {
+        startedAt.map { max(0, (currentDocument?.endedAt ?? date).timeIntervalSince($0)) }
     }
 
     private func receiveRecognitionInterruption(_ message: String) {
@@ -1497,7 +1544,7 @@ final class AppModel: ObservableObject {
             if let recognitionFailureMessage {
                 statusMessage += "；字幕中途停止：\(recognitionFailureMessage)"
             } else if let finalizationInterruption {
-                statusMessage += "；结尾字幕可能不完整：\(finalizationInterruption)"
+                statusMessage += "；字幕可能不完整：\(finalizationInterruption)"
             }
             if let pendingCompletionNotice {
                 statusMessage = "\(pendingCompletionNotice)；\(statusMessage)"

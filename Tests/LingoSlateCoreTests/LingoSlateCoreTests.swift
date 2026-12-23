@@ -823,6 +823,36 @@ final class LingoSlateCoreTests: XCTestCase {
         XCTAssertEqual(snapshot.finalSegments[0].state, .translated)
     }
 
+    func testLateCaptionFromAnOutageKeepsTheLiveCaption() async {
+        let pipeline = SubtitlePipeline(
+            course: Course(name: "Concurrency"),
+            translationEngine: TestTranslationEngine()
+        )
+        let final = { (text: String, start: TimeInterval) in
+            RecognitionEvent.final(
+                id: UUID(),
+                text: text,
+                startTime: start,
+                endTime: start + 2,
+                speaker: nil,
+                provider: "test"
+            )
+        }
+        await pipeline.consume(final("Live again.", 40))
+        await pipeline.consume(
+            .provisional(id: UUID(), text: "And now", startTime: 42, endTime: 43, provider: "test")
+        )
+
+        await pipeline.consume(final("Said during the outage.", 10))
+
+        let snapshot = await pipeline.currentSnapshot()
+        XCTAssertEqual(snapshot.provisionalSegment?.sourceText, "And now")
+        XCTAssertEqual(
+            snapshot.finalSegments.map(\.sourceText),
+            ["Said during the outage.", "Live again."]
+        )
+    }
+
     func testPipelineSnapshotStreamDropsStaleUIUpdates() async {
         let pipeline = SubtitlePipeline(
             course: Course(name: "Concurrency"),

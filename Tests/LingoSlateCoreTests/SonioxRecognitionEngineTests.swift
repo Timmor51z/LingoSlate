@@ -343,7 +343,7 @@ final class SonioxRecognitionEngineTests: XCTestCase {
         )
         XCTAssertEqual(
             [1, 2, 3, 4, 5, 60].map(SonioxReconnectPolicy.delayMilliseconds(forAttempt:)),
-            [1_000, 2_000, 4_000, 8_000, 15_000, 15_000]
+            [1_000, 2_000, 4_000, 5_000, 5_000, 5_000]
         )
     }
 
@@ -367,6 +367,55 @@ final class SonioxRecognitionEngineTests: XCTestCase {
         history.append(SonioxAudioChunk(start: 4, samples: [4, 5]))
 
         XCTAssertEqual(history.drain().map(\.start), [2, 4])
+    }
+
+    func testShortBacklogStaysOnTheLiveConnection() {
+        let chunks = audioChunks(from: 0, seconds: 4.8)
+
+        let parts = SonioxBacklog.split(chunks, continuingAt: chunks.last?.end ?? 0)
+
+        XCTAssertTrue(parts.backfills.isEmpty)
+        XCTAssertEqual(parts.live, chunks)
+    }
+
+    func testLongBacklogIsCutInPauses() throws {
+        let pauses = [29.4, 60.0, 88.2]
+        let chunks = audioChunks(from: 0, seconds: 90, pauses: pauses)
+
+        let parts = SonioxBacklog.split(chunks, continuingAt: try XCTUnwrap(chunks.last).end)
+
+        XCTAssertEqual(parts.backfills.flatMap { $0 } + parts.live, chunks)
+        let starts = (parts.backfills + [parts.live]).compactMap(\.first?.start)
+        XCTAssertEqual(starts.map { Double($0) / 16_000 }, [0] + pauses)
+    }
+
+    func testBacklogWithAGapBecomesSeparateBackfills() {
+        let before = audioChunks(from: 0, seconds: 3)
+        let after = audioChunks(from: 160_000, seconds: 3)
+
+        let connected = SonioxBacklog.split(before + after, continuingAt: 160_000 + 48_000)
+        XCTAssertEqual(connected.backfills, [before])
+        XCTAssertEqual(connected.live, after)
+
+        let separate = SonioxBacklog.split(before + after, continuingAt: 320_000)
+        XCTAssertEqual(separate.backfills, [before, after])
+        XCTAssertTrue(separate.live.isEmpty)
+    }
+
+    /// 60 ms chunks of steady sound. Each pause is silent for one chunk on both sides.
+    private func audioChunks(
+        from start: Int,
+        seconds: Double,
+        pauses: [Double] = []
+    ) -> [SonioxAudioChunk] {
+        let pauseIndices = Set(pauses.map { Int(($0 / 0.06).rounded()) })
+        return (0..<Int((seconds / 0.06).rounded())).map { index in
+            let isSilent = pauseIndices.contains(index) || pauseIndices.contains(index + 1)
+            return SonioxAudioChunk(
+                start: start + index * 960,
+                samples: Array(repeating: isSilent ? 0 : 0.1, count: 960)
+            )
+        }
     }
 
     func testCatchUpPolicyDelaysOnlyLongBursts() {

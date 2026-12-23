@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import LingoSlateAudio
 import LingoSlateCore
 import XCTest
@@ -146,6 +147,7 @@ final class AppModelTests: XCTestCase {
                 defaults: defaults,
                 legacyBundleIdentifiers: []
             ),
+            sonioxCredentialStore: SonioxCredentialStore(storedAPIKey: "test-key"),
             settingsDefaults: defaults,
             sessionDirectoryURL: directory,
             recognitionEngineFactory: { _ in
@@ -212,8 +214,12 @@ final class AppModelTests: XCTestCase {
         try await waitUntil { model.lifecycleState == .running }
         model.stopSession()
         try await waitUntil { model.lifecycleState == .finalizing }
+        // The clock stops with the class, not when the last captions are done.
+        let elapsed = try XCTUnwrap(model.elapsedTime(at: .distantFuture))
+        XCTAssertLessThan(elapsed, 60)
         model.stopSession()
         try await waitUntil { model.lifecycleState == .completed }
+        XCTAssertEqual(model.elapsedTime(at: .distantFuture), elapsed)
 
         let finalizeCount = await recognition.finalizeCount
         XCTAssertEqual(finalizeCount, 1)
@@ -350,6 +356,7 @@ final class AppModelTests: XCTestCase {
         let recognition = FailingTestRecognitionEngine()
         let model = AppModel(
             profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+            sonioxCredentialStore: SonioxCredentialStore(storedAPIKey: "test-key"),
             settingsDefaults: defaults,
             sessionDirectoryURL: directory,
             sonioxRecognitionFactory: { _ in recognition },
@@ -391,11 +398,10 @@ final class AppModelTests: XCTestCase {
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
             defer { defaults.removePersistentDomain(forName: suiteName) }
             defaults.set(isEnabled, forKey: AppModel.retranscribesWithSonioxKey)
-            setenv("SONIOX_API_KEY", "test-key", 1)
-            defer { unsetenv("SONIOX_API_KEY") }
             let capture = FailingTestAudioCapture()
             let model = AppModel(
                 profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+                sonioxCredentialStore: SonioxCredentialStore(storedAPIKey: "test-key"),
                 settingsDefaults: defaults,
                 sessionDirectoryURL: directory,
                 sonioxRecognitionFactory: { _ in CompletingTestRecognitionEngine() },
@@ -450,11 +456,17 @@ final class AppModelTests: XCTestCase {
                 }
             )
 
+            var statuses: [String] = []
+            let observation = model.$statusMessage.sink { statuses.append($0) }
+            defer { observation.cancel() }
+
             model.audioSource = source
             XCTAssertTrue(model.canStart)
             model.startSession()
             try await waitUntil { model.lifecycleState == .running }
             XCTAssertEqual(requested, [includesMicrophone])
+            XCTAssertTrue(statuses.contains { $0.contains("正在连接电脑声音") })
+            XCTAssertFalse(statuses.contains { $0.contains("正在连接麦克风") })
             model.stopSession()
             try await waitUntil { model.lifecycleState == .completed }
         }
@@ -599,7 +611,7 @@ final class AppModelTests: XCTestCase {
         let suiteName = "LingoSlateHighAccuracy-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        let credentials = SonioxCredentialStore()
+        let credentials = SonioxCredentialStore(storedAPIKey: "")
         let makeModel = { (reason: String?) in
             AppModel(
                 profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
@@ -621,6 +633,45 @@ final class AppModelTests: XCTestCase {
         let nextLaunch = makeModel("不支持高精度")
         XCTAssertEqual(nextLaunch.processingMode, expected)
         XCTAssertEqual(nextLaunch.statusMessage, "就绪")
+    }
+
+    @MainActor
+    func testLaunchDoesNotWaitForTheKeychain() async throws {
+        for storedMode in [ProcessingMode.soniox, .highAccuracy] {
+            let suiteName = "LingoSlateKeychain-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let profileStore = UserProfileStore(defaults: defaults, legacyBundleIdentifiers: [])
+            AppModel(
+                profileStore: profileStore,
+                sonioxCredentialStore: SonioxCredentialStore(storedAPIKey: ""),
+                settingsDefaults: defaults,
+                highAccuracyUnavailableReason: nil
+            ).processingMode = storedMode
+            // Stands in for the system prompt, which blocks until the user answers.
+            let prompt = DispatchSemaphore(value: 0)
+            let credentials = SonioxCredentialStore(read: {
+                prompt.wait()
+                return "test-key"
+            })
+
+            let model = AppModel(
+                profileStore: profileStore,
+                sonioxCredentialStore: credentials,
+                settingsDefaults: defaults,
+                highAccuracyUnavailableReason: "不支持高精度"
+            )
+
+            XCTAssertTrue(model.isLoadingAPIKey)
+            // Soniox needs the key. On-device recognition does not.
+            XCTAssertEqual(model.canStart, storedMode != .soniox)
+
+            prompt.signal()
+            try await waitUntil { !model.isLoadingAPIKey }
+            XCTAssertEqual(credentials.storedAPIKey, "test-key")
+            XCTAssertEqual(model.processingMode, .soniox)
+            XCTAssertTrue(model.canStart)
+        }
     }
 
     @MainActor

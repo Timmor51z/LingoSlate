@@ -170,7 +170,7 @@ final class WorkspaceRenderingTests: XCTestCase {
         let renderer = ImageRenderer(
             content: ClassroomWorkspaceView(
                 profileStore: profileStore,
-                sonioxCredentialStore: SonioxCredentialStore()
+                sonioxCredentialStore: SonioxCredentialStore(storedAPIKey: "")
             )
             .frame(width: 760, height: 520)
             .background(Color(nsColor: .windowBackgroundColor))
