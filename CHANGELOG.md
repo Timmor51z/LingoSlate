@@ -32,6 +32,10 @@ Test builds are published as `v0.2.0-beta.*` on the [Releases page](https://gith
 - Quitting or crashing during a class no longer leaves an unreadable recording.
 - A changed or disconnected microphone no longer stops the recording silently.
 - Losing the network no longer ends a Soniox session. The app reconnects and sends the audio that Soniox had not confirmed.
+- Captions no longer stay behind by the length of an outage for the rest of the class, and ending the class soon after an outage no longer drops the last captions.
+- The window opens at once when macOS asks for access to the saved Soniox key. Before, the app showed nothing until the question was answered.
+- The class timer stops when the class ends.
+- Starting with computer audio no longer says that the app is connecting to the microphone.
 - Correcting a caption no longer rewrites unrelated later sentences.
 - High accuracy cannot be selected on an Intel Mac or in a build without the Metal library, where it would end the app.
 

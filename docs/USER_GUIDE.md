@@ -196,7 +196,7 @@ Open **History** to review, play, share, or delete saved mobile sessions.
 
 ### Credentials
 
-- macOS stores the Soniox API key in Keychain.
+- macOS stores the Soniox API key in Keychain. After an update macOS may ask you to allow access again; until you answer, the status bar says so and a Soniox session cannot start.
 - iPhone stores the broker token in Keychain.
 - The permanent iPhone Soniox key belongs only in Worker secrets.
 
@@ -222,7 +222,7 @@ It needs an Apple Silicon Mac and a build that includes the Metal library. Point
 
 ### Soniox stops after a network interruption
 
-LingoSlate keeps recording and keeps retrying until the network returns or you select **Stop**. After reconnecting it also transcribes roughly the last minute of audio it could not send; captions for a longer outage are missing, but the recording is complete. If Soniox rejects the connection, for example because the account has no credit, captions stop and the status bar says so while the recording continues.
+LingoSlate keeps recording and keeps retrying until the network returns or you select **Stop**. After reconnecting, captions continue with what is being said now. Roughly the last minute of audio it could not send is transcribed at the same time, and those captions appear in their place within about half a minute. Captions for a longer outage are missing, but the recording is complete. If you select **Stop** soon after an outage, finishing the captions can take up to 45 seconds. If Soniox rejects the connection, for example because the account has no credit, captions stop and the status bar says so while the recording continues.
 
 ### Chinese text is missing
 
