@@ -1,6 +1,7 @@
 name: Release
 
-# Push a tag such as v0.2.0-beta.1 to publish an Intel build as a prerelease.
+# A tag such as v0.2.0-beta.1 publishes an Intel build. Creating the release on GitHub also
+# creates the tag; the files are then added to that release.
 on:
   push:
     tags: ["v*"]
@@ -19,28 +20,19 @@ jobs:
       - name: Package
         run: |
           mkdir dist
-          ls -d .build/release/*.bundle || true
           ditto -c -k --keepParent .build/LingoSlate.app dist/LingoSlate-macOS-Intel.zip
           HASH="$(shasum -a 256 dist/LingoSlate-macOS-Intel.zip | awk '{print $1}')"
           sed -e "s/@TAG@/$GITHUB_REF_NAME/" -e "s/@SHA256@/$HASH/" \
             scripts/install-release.sh > dist/install.sh
           echo "$HASH"
-      - name: Start and quit the app away from the build folder
-        run: |
-          mkdir "$RUNNER_TEMP/app"
-          ditto -x -k dist/LingoSlate-macOS-Intel.zip "$RUNNER_TEMP/app"
-          mv .build "$RUNNER_TEMP/build-moved"
-          open "$RUNNER_TEMP/app/LingoSlate.app"
-          sleep 20
-          pgrep -x LingoSlate
-          osascript -e 'quit app "LingoSlate"' || pkill -TERM -x LingoSlate
-          sleep 5
-          if pgrep -x LingoSlate; then echo "The app did not quit"; exit 1; fi
-          if ls ~/Library/Logs/DiagnosticReports/LingoSlate* 2>/dev/null; then exit 1; fi
+      - run: ./scripts/smoke-test-app.sh dist/LingoSlate-macOS-Intel.zip
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --prerelease \
-            --title "LingoSlate $GITHUB_REF_NAME" \
-            --notes "Test build for Intel Macs with macOS 15 or later. It is not notarized. High accuracy mode does not work on Intel. Install: \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh | zsh\`"
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
+              --title "LingoSlate $GITHUB_REF_NAME" --notes ""
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --notes "Test build for Intel Macs with macOS 15 or later. It is not notarized. High accuracy mode does not work on Intel. Install: \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh | zsh\`"

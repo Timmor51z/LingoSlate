@@ -55,6 +55,11 @@ jobs:
         run: |
           codesign --verify --deep --strict .build/LingoSlate.app
           lipo -archs .build/LingoSlate.app/Contents/MacOS/LingoSlate
+          ls -d .build/release/*.bundle || true
+      - name: Start and quit the packaged app
+        run: |
+          ditto -c -k --keepParent .build/LingoSlate.app "$RUNNER_TEMP/LingoSlate.zip"
+          ./scripts/smoke-test-app.sh "$RUNNER_TEMP/LingoSlate.zip"
 
   key-broker:
     runs-on: ubuntu-latest
