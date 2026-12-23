@@ -41,11 +41,16 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
     private static let connectionTimeout = Duration.seconds(10)
     private static let pingInterval = Duration.seconds(5)
     private static let pongTimeout = Duration.seconds(15)
-    private static let finalizationTimeout = Duration.seconds(20)
+    /// Ending a class waits this long at most, which leaves time to save before a quit.
+    private static let finalizationLimit = Duration.seconds(45)
+    private static let maximumBackfillCount = 5
 
     private let apiKeyProvider: APIKeyProvider
     private let session: URLSession
     private let endpointURL: URL
+    /// Ending a class stops waiting when Soniox processes no more audio for this long.
+    private let stallTimeout: Duration
+    private let isBackfill: Bool
     private let clock = ContinuousClock()
     private let continuation: AsyncStream<RecognitionEvent>.Continuation
     private var configuration: RecognitionConfiguration?
@@ -64,11 +69,12 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
     private var lostBeforePosition = 0
     private var streamStartPosition = 0
     private var streamPosition: Int?
-    private var unconfirmedAudio = SonioxAudioHistory(
-        capacity: Int(SonioxRecognitionEngine.replayCapacitySeconds
-            * SonioxRecognitionEngine.sampleRate)
-    )
+    private var unconfirmedAudio: SonioxAudioHistory
     private var replayQueue: [SonioxAudioChunk] = []
+    /// Audio before this position was captured before the current connection opened.
+    private var liveStartPosition = 0
+    private var backfills: [UUID: SonioxRecognitionEngine] = [:]
+    private var isMissingBackfill = false
 
     private var connectedAt: ContinuousClock.Instant?
     private var lastPongAt: ContinuousClock.Instant?
@@ -76,8 +82,10 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
     private var reconnectGeneration = 0
     private var consecutiveReconnectAttempts = 0
     private var isInterrupted = false
-    private var finalizationDeadline: ContinuousClock.Instant?
+    private var processedMilliseconds = 0.0
+    private var lastProgressAt = ContinuousClock.now
     private var isFinalizing = false
+    private var isStreamComplete = false
     private var isFinished = false
     private var terminalError: SonioxRecognitionError?
 
@@ -99,7 +107,9 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
     init(
         apiKeyProvider: @escaping APIKeyProvider,
         session: URLSession,
-        endpointURL: URL
+        endpointURL: URL,
+        stallTimeout: Duration = .seconds(20),
+        isBackfill: Bool = false
     ) {
         let pair = AsyncStream<RecognitionEvent>.makeStream(
             bufferingPolicy: .bufferingNewest(256)
@@ -109,6 +119,12 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         self.apiKeyProvider = apiKeyProvider
         self.session = session
         self.endpointURL = endpointURL
+        self.stallTimeout = stallTimeout
+        self.isBackfill = isBackfill
+        unconfirmedAudio = SonioxAudioHistory(
+            // A backfill lags behind its upload, and has only its own audio to keep.
+            capacity: isBackfill ? .max : Int(Self.replayCapacitySeconds * Self.sampleRate)
+        )
     }
 
     public func start(configuration: RecognitionConfiguration) async throws {
@@ -167,32 +183,65 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         audioContinuation.finish()
         self.audioContinuation = nil
 
-        let deadline = clock.now.advanced(by: Self.finalizationTimeout)
-        finalizationDeadline = deadline
+        try await finishStream(by: clock.now.advanced(by: Self.finalizationLimit))
+    }
+
+    /// Transcribes audio that an outage held back. Retries until it is done or closed.
+    private func backfill(
+        _ chunks: [SonioxAudioChunk],
+        configuration: RecognitionConfiguration
+    ) async throws {
+        self.configuration = configuration
+        expectsTranslation = configuration.translationTargetLanguage != nil
+        replayQueue = chunks
+        isAudioDrained = true
+        isFinalizing = true
+        try await finishStream(by: nil)
+    }
+
+    private func finishStream(by deadline: ContinuousClock.Instant?) async throws {
+        lastProgressAt = clock.now
         var endedSocket: URLSessionWebSocketTask?
-        while !isFinished, terminalError == nil, !Task.isCancelled, clock.now < deadline {
+        while !isFinished, terminalError == nil, !Task.isCancelled {
+            if let deadline {
+                guard clock.now < deadline, await !isStalled() else { break }
+            }
             // A reconnect replaces the socket, and the new stream needs its own end marker.
-            if isAudioDrained, let socket, endedSocket !== socket {
+            if isAudioDrained, !isStreamComplete, let socket, endedSocket !== socket {
                 do {
+                    if let last = replayQueue.last { splitBacklog(continuingAt: last.end) }
                     try await sendReplay(on: socket)
                     try await socket.send(.string(""))
                     endedSocket = socket
+                    continue
                 } catch {
-                    try? await reconnect(after: error, failedSocket: socket)
+                    reconnectInBackground(after: error, failedSocket: socket)
                 }
-            } else {
-                try? await Task.sleep(for: .milliseconds(50))
+            } else if socket == nil, reconnectTask == nil {
+                reconnectInBackground(after: nil, failedSocket: nil)
             }
+            try? await Task.sleep(for: .milliseconds(50))
         }
 
         if let terminalError { throw terminalError }
         if !isFinished {
-            // Captions so far are already delivered, so a missing tail must not fail the class.
-            continuation.yield(
-                .interrupted(message: "结束时未收到 Soniox 的最后结果，结尾几秒字幕可能缺失")
-            )
+            // Captions so far are already delivered, so a missing part must not fail the class.
+            if !backfills.isEmpty { isMissingBackfill = true }
+            if !isStreamComplete {
+                continuation.yield(
+                    .interrupted(message: "结束时未收到 Soniox 的最后结果，结尾几秒字幕可能缺失")
+                )
+            }
             finishSuccessfully()
         }
+    }
+
+    private func isStalled() async -> Bool {
+        var latest = lastProgressAt
+        for backfill in backfills.values {
+            latest = max(latest, await backfill.lastProgressAt)
+        }
+        return latest.duration(to: clock.now) > stallTimeout
     }
 
     private func sendAudio(_ stream: AsyncStream<SonioxAudioChunk>) async {
@@ -233,10 +282,14 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
                 try await reconnect(after: nil, failedSocket: nil)
                 continue
             }
+            // Audio from before the connection opened is all queued already, so it arrives
+            // here at once and is divided when the first live batch follows.
+            if batch.start < liveStartPosition {
+                replayQueue.append(batch)
+                return
+            }
             do {
-                if let last = replayQueue.last, last.end != batch.start {
-                    replayQueue.removeAll()
-                }
+                splitBacklog(continuingAt: batch.start)
                 try await sendReplay(on: currentSocket)
                 if let streamPosition, streamPosition != batch.start {
                     // Soniox timestamps assume gapless audio; a new stream restarts them.
@@ -257,6 +310,56 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
             try await transmit(chunk, on: currentSocket)
             replayQueue.removeFirst()
         }
+    }
+
+    /// Leaves only the last seconds of a long backlog on the live connection.
+    private func splitBacklog(continuingAt position: Int) {
+        guard !isBackfill, !replayQueue.isEmpty else { return }
+        let parts = SonioxBacklog.split(replayQueue, continuingAt: position)
+        replayQueue = parts.live
+        parts.backfills.forEach(startBackfill)
+    }
+
+    private func startBackfill(_ chunks: [SonioxAudioChunk]) {
+        guard let configuration, backfills.count < Self.maximumBackfillCount else {
+            isMissingBackfill = true
+            return
+        }
+        let id = UUID()
+        let engine = SonioxRecognitionEngine(
+            apiKeyProvider: apiKeyProvider,
+            session: session,
+            endpointURL: endpointURL,
+            isBackfill: true
+        )
+        backfills[id] = engine
+        Task { [weak self] in
+            async let isComplete = (try? await engine.backfill(
+                chunks,
+                configuration: configuration
+            )) != nil
+            for await event in engine.events {
+                switch event {
+                case .final, .bilingualFinal:
+                    await self?.receiveBackfill(event)
+                default:
+                    // The live connection owns the unfinished caption and the status.
+                    break
+                }
+            }
+            await self?.finishBackfill(id, isComplete: isComplete)
+        }
+    }
+
+    private func receiveBackfill(_ event: RecognitionEvent) {
+        guard !isFinished else { return }
+        continuation.yield(event)
+    }
+
+    private func finishBackfill(_ id: UUID, isComplete: Bool) {
+        backfills[id] = nil
+        if !isComplete { isMissingBackfill = true }
+        if isStreamComplete, backfills.isEmpty { finishSuccessfully() }
     }
 
     private func transmit(
@@ -324,6 +427,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
     private func use(_ newSocket: URLSessionWebSocketTask) {
         socket = newSocket
         streamPosition = nil
+        processedMilliseconds = 0
         connectedAt = clock.now
         lastPongAt = clock.now
         receiveTask = Task { [weak self, newSocket] in
@@ -341,7 +445,9 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
 
     /// A Wi-Fi change can leave the socket open but dead for a long time.
     private func checkConnection(_ currentSocket: URLSessionWebSocketTask) -> Bool {
-        guard !isFinished, socket === currentSocket, let lastPongAt else { return false }
+        guard !isFinished, !isStreamComplete, socket === currentSocket, let lastPongAt else {
+            return false
+        }
         if lastPongAt.duration(to: clock.now) > Self.pongTimeout {
             Task {
                 try? await self.reconnect(
@@ -365,7 +471,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
 
     private func receiveMessages(from currentSocket: URLSessionWebSocketTask) async {
         do {
-            while !Task.isCancelled, !isFinished {
+            while !Task.isCancelled, !isFinished, !isStreamComplete {
                 let message = try await currentSocket.receive()
                 // Audio behind late results from a replaced connection is sent again.
                 guard socket === currentSocket else { return }
@@ -411,6 +517,14 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
             isInterrupted = false
             continuation.yield(.started)
         }
+        let processed = max(
+            response.finalAudioProcessedMilliseconds ?? 0,
+            response.totalAudioProcessedMilliseconds ?? 0
+        )
+        if processed > processedMilliseconds {
+            processedMilliseconds = processed
+            lastProgressAt = clock.now
+        }
         if let finalMilliseconds = response.finalAudioProcessedMilliseconds {
             unconfirmedAudio.discard(
                 before: streamStartPosition
@@ -425,7 +539,11 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
             guard isFinalizing else {
                 throw SonioxRetriableServerError(message: "服务端提前结束了连接")
             }
-            finishSuccessfully()
+            isStreamComplete = true
+            if let final = assembler.finish() {
+                continuation.yield(final.recognitionEvent)
+            }
+            if backfills.isEmpty { finishSuccessfully() }
         }
     }
 
@@ -461,6 +579,21 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         }
     }
 
+    private func reconnectInBackground(
+        after error: Error?,
+        failedSocket: URLSessionWebSocketTask?
+    ) {
+        Task {
+            do {
+                try await reconnect(after: error, failedSocket: failedSocket)
+            } catch is CancellationError {
+                return
+            } catch {
+                fail(error as? SonioxRecognitionError ?? .server(error.localizedDescription))
+            }
+        }
+    }
+
     /// Retries until it succeeds or the session ends: the recording keeps running, so an
     /// outage should only cost the captions it covers.
     private func performReconnect(lastErrorMessage: String) async throws {
@@ -476,9 +609,6 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
                 )
             )
             try await waitBeforeReconnecting(delay)
-            if let finalizationDeadline, clock.now >= finalizationDeadline {
-                throw CancellationError()
-            }
 
             let newSocket: URLSessionWebSocketTask
             do {
@@ -500,6 +630,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
             }
             assembler = SonioxUtteranceAssembler(expectsTranslation: expectsTranslation)
             replayQueue = unconfirmedAudio.drain() + replayQueue
+            liveStartPosition = acceptedSampleCount
             use(newSocket)
             return
         }
@@ -508,7 +639,8 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
     /// Ends a long wait early when the user stops, because the last sentences are still due.
     private func waitBeforeReconnecting(_ delay: Duration) async throws {
         let start = clock.now
-        while start.duration(to: clock.now) < (isFinalizing ? min(delay, .seconds(1)) : delay) {
+        while start.duration(to: clock.now)
+            < (isFinalizing && !isBackfill ? min(delay, .seconds(1)) : delay) {
             try await Task.sleep(for: .milliseconds(200))
         }
     }
@@ -517,6 +649,9 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         guard !isFinished else { return }
         if let final = assembler.finish() {
             continuation.yield(final.recognitionEvent)
+        }
+        if isMissingBackfill {
+            continuation.yield(.interrupted(message: "断网期间的部分字幕未能补上"))
         }
         continuation.yield(.finished)
         close()
@@ -550,6 +685,10 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         receiveTask = nil
+        for backfill in backfills.values {
+            Task { await backfill.close() }
+        }
+        backfills.removeAll()
         replayQueue.removeAll()
         _ = unconfirmedAudio.drain()
     }
@@ -611,6 +750,92 @@ struct SonioxAudioHistory {
     }
 }
 
+/// In a real class Soniox worked through a backlog only about 1.1 times as fast as real time,
+/// so audio that waited out an outage would hold back every later caption by nearly as much.
+/// A long backlog gets connections of its own.
+enum SonioxBacklog {
+    static let maximumLiveSeconds = 5.0
+    static let maximumPieceSeconds = 30.0
+    /// A cut may move this far to land in a pause instead of inside a word.
+    static let pauseSearchSeconds = 3.0
+
+    static func split(
+        _ chunks: [SonioxAudioChunk],
+        continuingAt position: Int
+    ) -> (backfills: [[SonioxAudioChunk]], live: [SonioxAudioChunk]) {
+        // One stream cannot contain gaps: Soniox timestamps assume continuous audio.
+        var runs: [[SonioxAudioChunk]] = []
+        for chunk in chunks {
+            if runs.last?.last?.end == chunk.start {
+                runs[runs.count - 1].append(chunk)
+            } else {
+                runs.append([chunk])
+            }
+        }
+
+        var live: [SonioxAudioChunk] = []
+        if let run = runs.last, run.last?.end == position {
+            runs.removeLast()
+            if sampleCount(run) <= samples(maximumLiveSeconds) {
+                live = run
+            } else {
+                let cut = quietestIndex(
+                    in: run,
+                    from: position - samples(pauseSearchSeconds),
+                    to: position
+                )
+                runs.append(Array(run[..<cut]))
+                live = Array(run[cut...])
+            }
+        }
+        return (runs.flatMap(pieces), live)
+    }
+
+    /// Pieces are transcribed side by side, so the whole backlog takes as long as one piece.
+    private static func pieces(of run: [SonioxAudioChunk]) -> [[SonioxAudioChunk]] {
+        let length = sampleCount(run)
+        let limit = samples(maximumPieceSeconds)
+        let count = (length + limit - 1) / limit
+        var pieces: [[SonioxAudioChunk]] = []
+        var remaining = run
+        for number in stride(from: 1, to: count, by: 1) {
+            let target = run[0].start + length * number / count
+            let margin = samples(pauseSearchSeconds) / 2
+            let cut = quietestIndex(in: remaining, from: target - margin, to: target + margin)
+            pieces.append(Array(remaining[..<cut]))
+            remaining = Array(remaining[cut...])
+        }
+        return (pieces + [remaining]).filter { !$0.isEmpty }
+    }
+
+    /// The chunk in the range that is quietest together with the one before it.
+    private static func quietestIndex(
+        in chunks: [SonioxAudioChunk],
+        from lowerBound: Int,
+        to upperBound: Int
+    ) -> Int {
+        let candidates = chunks.indices.dropFirst().filter {
+            chunks[$0].start >= lowerBound && chunks[$0].start < upperBound
+        }
+        return candidates.min {
+            energy(chunks[$0 - 1]) + energy(chunks[$0])
+                < energy(chunks[$1 - 1]) + energy(chunks[$1])
+        } ?? chunks.endIndex
+    }
+
+    private static func energy(_ chunk: SonioxAudioChunk) -> Float {
+        chunk.samples.reduce(0) { $0 + $1 * $1 } / Float(max(1, chunk.samples.count))
+    }
+
+    private static func sampleCount(_ run: [SonioxAudioChunk]) -> Int {
+        (run.last?.end ?? 0) - (run.first?.start ?? 0)
+    }
+
+    private static func samples(_ seconds: Double) -> Int {
+        Int(seconds * SonioxRecognitionEngine.sampleRate)
+    }
+}
+
 /// Soniox may drop clients that upload long bursts, so backlog is sent at a limited pace.
 enum SonioxCatchUpPolicy {
     static let initialBurstSeconds = 5.0
@@ -652,7 +877,7 @@ enum SonioxReconnectPolicy {
     }
 
     static func delayMilliseconds(forAttempt attempt: Int) -> Int {
-        min(15_000, 1_000 * (1 << min(max(attempt - 1, 0), 4)))
+        min(5_000, 1_000 * (1 << min(max(attempt - 1, 0), 3)))
     }
 }
 
