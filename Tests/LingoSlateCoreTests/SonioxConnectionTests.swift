@@ -64,14 +64,15 @@ final class SonioxConnectionTests: XCTestCase {
         try await engine.start(
             configuration: RecognitionConfiguration(course: Course(name: "Cloud"))
         )
-        // Ten seconds of sound with a pause just after eight seconds.
-        for index in 0..<100 {
-            let sample: Float = (80..<82).contains(index) ? 0 : 0.1
+        // Twelve seconds of sound with a pause just after ten seconds. Computer audio arrives
+        // in frames this small, and none of them may be lost during an outage.
+        for index in 0..<1_200 {
+            let sample: Float = (1_000..<1_020).contains(index) ? 0 : 0.1
             try await engine.accept(
                 AudioFrame(
-                    samples: Array(repeating: sample, count: 1_600),
+                    samples: Array(repeating: sample, count: 160),
                     sampleRate: 16_000,
-                    capturedAt: Double(index) / 10
+                    capturedAt: Double(index) / 100
                 )
             )
         }
@@ -82,9 +83,35 @@ final class SonioxConnectionTests: XCTestCase {
         let starts = result.startTimes.sorted()
         XCTAssertEqual(starts.count, 2)
         XCTAssertEqual(try XCTUnwrap(starts.first), 0)
-        XCTAssertEqual(try XCTUnwrap(starts.last), 8.1, accuracy: 0.05)
+        XCTAssertEqual(try XCTUnwrap(starts.last), 10.1, accuracy: 0.05)
         XCTAssertEqual(server.audioByteCounts.count, 3)
-        XCTAssertEqual(server.audioByteCounts.dropFirst().reduce(0, +), 100 * 1_600 * 2)
+        XCTAssertEqual(server.audioByteCounts.dropFirst().reduce(0, +), 1_200 * 160 * 2)
+    }
+
+    func testOutageLongerThanTheQueueIsReported() async throws {
+        let server = try LocalSonioxServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        let engine = try makeEngine(port: port)
+        let collector = collectCaptions(of: engine)
+
+        try await engine.start(
+            configuration: RecognitionConfiguration(course: Course(name: "Cloud"))
+        )
+        for index in 0..<65 {
+            try await engine.accept(
+                AudioFrame(
+                    samples: Array(repeating: 0.1, count: 16_000),
+                    sampleRate: 16_000,
+                    capturedAt: Double(index)
+                )
+            )
+        }
+        try await engine.finalize()
+
+        let result = await collector.value
+        XCTAssertEqual(result.interruptions.last, "断网期间的部分字幕未能补上")
+        XCTAssertGreaterThan(server.audioByteCounts.reduce(0, +), 55 * 16_000 * 2)
     }
 
     func testEndingAClassWaitsWhileSonioxIsStillWorking() async throws {

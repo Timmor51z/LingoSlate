@@ -222,7 +222,7 @@ It needs an Apple Silicon Mac and a build that includes the Metal library. Point
 
 ### Soniox stops after a network interruption
 
-LingoSlate keeps recording and keeps retrying until the network returns or you select **Stop**. After reconnecting, captions continue with what is being said now. Roughly the last minute of audio it could not send is transcribed at the same time, and those captions appear in their place within about half a minute. Captions for a longer outage are missing, but the recording is complete. If you select **Stop** soon after an outage, finishing the captions can take up to 45 seconds. If Soniox rejects the connection, for example because the account has no credit, captions stop and the status bar says so while the recording continues.
+LingoSlate keeps recording and keeps retrying until the network returns or you select **Stop**. After reconnecting, captions continue with what is being said now. Roughly the last minute of audio it could not send is transcribed at the same time, and those captions appear in their place within about half a minute. Captions for a longer outage are missing and the status bar says so when the class ends, but the recording is complete. If you select **Stop** soon after an outage, finishing the captions can take up to 45 seconds. If Soniox rejects the connection, for example because the account has no credit, captions stop and the status bar says so while the recording continues.
 
 ### Chinese text is missing
 

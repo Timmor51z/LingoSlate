@@ -36,7 +36,8 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
     fileprivate static let sampleRate = 16_000.0
     /// 60 ms: every batch waits to fill up, so its length adds to the caption delay.
     private static let audioBatchSampleCount = 960
-    private static let audioQueueCapacity = 1_024
+    /// One minute. Counting batches keeps this independent of how the source sizes its frames.
+    private static let audioQueueCapacity = 1_000
     private static let replayCapacitySeconds = 30.0
     private static let connectionTimeout = Duration.seconds(10)
     private static let pingInterval = Duration.seconds(5)
@@ -66,6 +67,9 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
     // Positions count captured samples since the session started, so timestamps stay
     // aligned with the recording even when audio is dropped or sent again.
     private var acceptedSampleCount = 0
+    private var batcher = SonioxAudioBatcher(
+        targetSampleCount: SonioxRecognitionEngine.audioBatchSampleCount
+    )
     private var lostBeforePosition = 0
     private var streamStartPosition = 0
     private var streamPosition: Int?
@@ -74,7 +78,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
     /// Audio before this position was captured before the current connection opened.
     private var liveStartPosition = 0
     private var backfills: [UUID: SonioxRecognitionEngine] = [:]
-    private var isMissingBackfill = false
+    private var isMissingCaptions = false
 
     private var connectedAt: ContinuousClock.Instant?
     private var lastPongAt: ContinuousClock.Instant?
@@ -157,17 +161,21 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
     public func accept(_ frame: AudioFrame) async throws {
         if let terminalError { throw terminalError }
         guard !isFinalizing, !isFinished else { return }
-        guard let audioContinuation else {
+        guard audioContinuation != nil else {
             throw SonioxRecognitionError.notStarted
         }
         guard abs(frame.sampleRate - Self.sampleRate) < 1 else {
             throw SonioxRecognitionError.invalidSampleRate(frame.sampleRate)
         }
-        guard !frame.samples.isEmpty else { return }
-        let chunk = SonioxAudioChunk(start: acceptedSampleCount, samples: frame.samples)
-        acceptedSampleCount = chunk.end
-        if case let .dropped(oldest) = audioContinuation.yield(chunk) {
+        batcher.append(frame.samples).forEach(enqueue)
+    }
+
+    private func enqueue(_ samples: [Float]) {
+        let batch = SonioxAudioChunk(start: acceptedSampleCount, samples: samples)
+        acceptedSampleCount = batch.end
+        if case let .dropped(oldest) = audioContinuation?.yield(batch) {
             lostBeforePosition = max(lostBeforePosition, oldest.end)
+            isMissingCaptions = true
         }
     }
 
@@ -180,6 +188,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
             throw SonioxRecognitionError.notStarted
         }
         isFinalizing = true
+        if let samples = batcher.finish() { enqueue(samples) }
         audioContinuation.finish()
         self.audioContinuation = nil
 
@@ -226,7 +235,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         if let terminalError { throw terminalError }
         if !isFinished {
             // Captions so far are already delivered, so a missing part must not fail the class.
-            if !backfills.isEmpty { isMissingBackfill = true }
+            if !backfills.isEmpty { isMissingCaptions = true }
             if !isStreamComplete {
                 continuation.yield(
                     .interrupted(message: "结束时未收到 Soniox 的最后结果，结尾几秒字幕可能缺失")
@@ -246,25 +255,9 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
 
     private func sendAudio(_ stream: AsyncStream<SonioxAudioChunk>) async {
         defer { isAudioDrained = true }
-        var batcher = SonioxAudioBatcher(targetSampleCount: Self.audioBatchSampleCount)
-        var batchStart = 0
-        var expectedStart = 0
         do {
-            for await chunk in stream {
-                try Task.checkCancellation()
-                if chunk.start != expectedStart {
-                    _ = batcher.finish()
-                    batchStart = chunk.start
-                }
-                expectedStart = chunk.end
-                for samples in batcher.append(chunk.samples) {
-                    let batch = SonioxAudioChunk(start: batchStart, samples: samples)
-                    batchStart = batch.end
-                    try await send(batch)
-                }
-            }
-            if let samples = batcher.finish() {
-                try await send(SonioxAudioChunk(start: batchStart, samples: samples))
+            for await batch in stream {
+                try await send(batch)
             }
         } catch is CancellationError {
             return
@@ -322,7 +315,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
 
     private func startBackfill(_ chunks: [SonioxAudioChunk]) {
         guard let configuration, backfills.count < Self.maximumBackfillCount else {
-            isMissingBackfill = true
+            isMissingCaptions = true
             return
         }
         let id = UUID()
@@ -358,7 +351,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
 
     private func finishBackfill(_ id: UUID, isComplete: Bool) {
         backfills[id] = nil
-        if !isComplete { isMissingBackfill = true }
+        if !isComplete { isMissingCaptions = true }
         if isStreamComplete, backfills.isEmpty { finishSuccessfully() }
     }
 
@@ -650,7 +643,7 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         if let final = assembler.finish() {
             continuation.yield(final.recognitionEvent)
         }
-        if isMissingBackfill {
+        if isMissingCaptions {
             continuation.yield(.interrupted(message: "断网期间的部分字幕未能补上"))
         }
         continuation.yield(.finished)

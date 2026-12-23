@@ -33,6 +33,7 @@ Test builds are published as `v0.2.0-beta.*` on the [Releases page](https://gith
 - A changed or disconnected microphone no longer stops the recording silently.
 - Losing the network no longer ends a Soniox session. The app reconnects and sends the audio that Soniox had not confirmed.
 - Captions no longer stay behind by the length of an outage for the rest of the class, and ending the class soon after an outage no longer drops the last captions.
+- After an outage, computer audio gets back about the last minute of captions, like the microphone. Before, it was only about 11 seconds. If captions are still missing, the status bar says so when the class ends.
 - The window opens at once when macOS asks for access to the saved Soniox key. Before, the app showed nothing until the question was answered.
 - The class timer stops when the class ends.
 - Starting with computer audio no longer says that the app is connecting to the microphone.
