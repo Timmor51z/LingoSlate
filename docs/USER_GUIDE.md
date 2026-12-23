@@ -13,7 +13,7 @@ Ask for permission where required and follow the rules of the classroom, workpla
 | Mode | Best for | Trade-off |
 | --- | --- | --- |
 | Energy-saving | Battery life, smaller download, ordinary speech | Lower recognition accuracy on difficult accents and technical lectures |
-| High accuracy | Technical lectures, difficult accents, post-class refinement | Larger downloads, more memory, longer warmup and finalization |
+| High accuracy | Technical lectures, difficult accents, post-class refinement | Apple Silicon only; larger downloads, more memory, longer warmup and finalization |
 | Soniox | Lowest setup burden and strongest cloud recognition | Requires internet, Soniox credit, and cloud audio processing |
 
 The iPhone app uses Soniox in the current release.

@@ -17,6 +17,20 @@ public actor TranslateGemmaTranslationEngine: TranslationEngine {
 
     public nonisolated let identifier = "translategemma-4b"
 
+    /// MLX ends the app instead of throwing when it cannot run, so check this before using it.
+    /// The build script puts the Metal library next to the app's executable.
+    public static let unavailableReason: String? = {
+        #if arch(arm64)
+        let library = Bundle.main.executableURL?
+            .deletingLastPathComponent()
+            .appendingPathComponent("mlx.metallib")
+        let hasLibrary = library.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        return hasLibrary ? nil : "这个版本缺少“高精度”需要的 Metal 组件"
+        #else
+        return "“高精度”需要 Apple 芯片的 Mac"
+        #endif
+    }()
+
     private static let modelID =
         "mlx-community/translategemma-4b-it-4bit_immersive-translate"
     private static let modelRevision = "55fe183d44e6e1fa3e3b1eb2bb8a23f069d515c9"

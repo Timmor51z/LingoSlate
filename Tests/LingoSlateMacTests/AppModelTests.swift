@@ -595,6 +595,35 @@ final class AppModelTests: XCTestCase {
     }
 
     @MainActor
+    func testRememberedHighAccuracyIsReplacedWhereItCannotRun() throws {
+        let suiteName = "LingoSlateHighAccuracy-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let credentials = SonioxCredentialStore()
+        let makeModel = { (reason: String?) in
+            AppModel(
+                profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+                sonioxCredentialStore: credentials,
+                settingsDefaults: defaults,
+                highAccuracyUnavailableReason: reason
+            )
+        }
+        makeModel(nil).processingMode = .highAccuracy
+
+        XCTAssertEqual(makeModel(nil).processingMode, .highAccuracy)
+
+        // Without a key the replacement must stay on this Mac.
+        let expected: ProcessingMode = credentials.hasAPIKey ? .soniox : .local
+        let model = makeModel("不支持高精度")
+        XCTAssertEqual(model.processingMode, expected)
+        XCTAssertTrue(model.statusMessage.hasPrefix("不支持高精度"))
+
+        let nextLaunch = makeModel("不支持高精度")
+        XCTAssertEqual(nextLaunch.processingMode, expected)
+        XCTAssertEqual(nextLaunch.statusMessage, "就绪")
+    }
+
+    @MainActor
     private func waitUntil(
         timeout: Duration = .seconds(3),
         condition: @escaping @MainActor () -> Bool

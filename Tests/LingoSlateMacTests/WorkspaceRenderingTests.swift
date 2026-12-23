@@ -109,6 +109,53 @@ final class WorkspaceRenderingTests: XCTestCase {
     }
 
     @MainActor
+    func testHighAccuracyCannotBeSelectedWhereItCannotRun() throws {
+        let suiteName = "LingoSlateModePickerTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        func segments(unavailableReason: String?) throws -> [String: Bool] {
+            let model = AppModel(
+                profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+                settingsDefaults: defaults,
+                highAccuracyUnavailableReason: unavailableReason
+            )
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 1_000, height: 680),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            let view = NSHostingView(rootView: ClassroomWorkspaceView(model: model))
+            window.contentView = view
+            view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            let picker = try XCTUnwrap(segmentedControls(in: view).first { control in
+                (0..<control.segmentCount).contains { control.label(forSegment: $0) == "高精度" }
+            })
+            return Dictionary(uniqueKeysWithValues: (0..<picker.segmentCount).map {
+                (picker.label(forSegment: $0) ?? "", picker.isEnabled(forSegment: $0))
+            })
+        }
+
+        XCTAssertEqual(
+            try segments(unavailableReason: nil),
+            ["省电": true, "高精度": true, "Soniox": true]
+        )
+        XCTAssertEqual(
+            try segments(unavailableReason: "不支持高精度"),
+            ["省电": true, "高精度": false, "Soniox": true]
+        )
+    }
+
+    @MainActor
+    private func segmentedControls(in view: NSView) -> [NSSegmentedControl] {
+        if let control = view as? NSSegmentedControl { return [control] }
+        return view.subviews.flatMap { segmentedControls(in: $0) }
+    }
+
+    @MainActor
     func testWorkspaceRendersAtCompactWidth() throws {
         let suiteName = "LingoSlateWorkspaceLayoutTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

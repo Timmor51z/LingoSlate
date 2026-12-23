@@ -172,12 +172,17 @@ struct ClassroomWorkspaceView: View {
         Picker("模式", selection: $model.processingMode) {
             Text("省电").tag(ProcessingMode.local)
             Text("高精度").tag(ProcessingMode.highAccuracy)
+                .selectionDisabled(model.highAccuracyUnavailableReason != nil)
             Text("Soniox").tag(ProcessingMode.soniox)
         }
         .pickerStyle(.segmented)
         .frame(width: 220)
         .disabled(model.isActive || model.isWarmingUp)
-        .help("Soniox 使用云端实时转写与翻译")
+        .help(
+            ["Soniox 使用云端实时转写与翻译", model.highAccuracyUnavailableReason]
+                .compactMap { $0 }
+                .joined(separator: "；")
+        )
     }
 
     private var sessionActions: some View {

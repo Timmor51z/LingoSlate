@@ -74,6 +74,8 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var isTestingMicrophone = false
 
+    /// Set when this Mac or this build cannot run High accuracy.
+    let highAccuracyUnavailableReason: String?
     let inputLevelMeter = InputLevelMeter()
     let transcript = LiveTranscript()
     private(set) var snapshot = TranscriptSnapshot() {
@@ -170,6 +172,8 @@ final class AppModel: ObservableObject {
         profileStore: UserProfileStore = UserProfileStore(),
         sonioxCredentialStore: SonioxCredentialStore? = nil,
         settingsDefaults: UserDefaults = .standard,
+        highAccuracyUnavailableReason: String? = TranslateGemmaTranslationEngine
+            .unavailableReason,
         sessionDirectoryURL: URL? = nil,
         postClassAudioBuffer: SessionAudioBuffer = SessionAudioBuffer(),
         recognitionEngineFactory: @escaping (LocalRecognitionProfile) -> any SpeechRecognitionEngine = {
@@ -192,6 +196,7 @@ final class AppModel: ObservableObject {
         self.profileStore = profileStore
         self.sonioxCredentialStore = sonioxCredentialStore ?? SonioxCredentialStore()
         self.settingsDefaults = settingsDefaults
+        self.highAccuracyUnavailableReason = highAccuracyUnavailableReason
         correctionStore = TranscriptCorrectionStore(defaults: settingsDefaults)
         self.sessionDirectoryURL = sessionDirectoryURL
         self.postClassAudioBuffer = postClassAudioBuffer
@@ -209,7 +214,17 @@ final class AppModel: ObservableObject {
         sessionStore = SessionStore(directoryURL: sessionDirectoryURL)
         if let storedMode = settingsDefaults.string(forKey: Self.processingModeKey)
             .flatMap(ProcessingMode.init(rawValue:)) {
-            processingMode = storedMode
+            if storedMode == .highAccuracy, let highAccuracyUnavailableReason {
+                // Audio that stayed on this Mac must not go to the cloud unless the user has
+                // set that up.
+                let usesSoniox = self.sonioxCredentialStore.hasAPIKey
+                processingMode = usesSoniox ? .soniox : .local
+                settingsDefaults.set(processingMode.rawValue, forKey: Self.processingModeKey)
+                statusMessage = "\(highAccuracyUnavailableReason)，"
+                    + "已改用“\(usesSoniox ? "Soniox" : "省电")”"
+            } else {
+                processingMode = storedMode
+            }
         }
         Task { [weak self] in
             await self?.recoverInterruptedSessions()
