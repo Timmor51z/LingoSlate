@@ -295,10 +295,10 @@ struct ClassroomWorkspaceView: View {
                 }
             }
 
-            if let startedAt = model.startedAt {
+            if model.startedAt != nil {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     Label(
-                        durationText(context.date.timeIntervalSince(startedAt)),
+                        durationText(model.elapsedTime(at: context.date) ?? 0),
                         systemImage: "clock"
                     )
                     .monospacedDigit()

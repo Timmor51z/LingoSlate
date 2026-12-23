@@ -6,12 +6,38 @@ import Security
 final class SonioxCredentialStore: ObservableObject {
     @Published private(set) var storedAPIKey = ""
     @Published private(set) var errorMessage: String?
+    private(set) var isLoading = true
 
-    private static let service = "com.timmorzhu.LingoSlate.soniox"
-    private static let account = "api-key"
+    private nonisolated static let service = "com.timmorzhu.LingoSlate.soniox"
+    private nonisolated static let account = "api-key"
+    private var loadTask: Task<Void, Never>?
 
-    init() {
-        storedAPIKey = Self.read() ?? ""
+    /// Reads in the background: macOS may first ask the user to allow access, and the app
+    /// would have no window until they answer.
+    init(read: @escaping @Sendable () -> String? = { SonioxCredentialStore.readKeychain() }) {
+        loadTask = Task { [weak self] in
+            let value = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: read())
+                }
+            }
+            self?.finishLoading(value)
+        }
+    }
+
+    init(storedAPIKey: String) {
+        self.storedAPIKey = storedAPIKey
+        isLoading = false
+    }
+
+    func waitUntilLoaded() async {
+        await loadTask?.value
+    }
+
+    private func finishLoading(_ value: String?) {
+        // A key saved in the meantime is newer than the one that was read.
+        if isLoading { storedAPIKey = value ?? "" }
+        isLoading = false
     }
 
     var effectiveAPIKey: String {
@@ -38,6 +64,7 @@ final class SonioxCredentialStore: ObservableObject {
         let status = SecItemAdd(item as CFDictionary, nil)
         if status == errSecSuccess {
             storedAPIKey = value
+            isLoading = false
             errorMessage = nil
         } else {
             errorMessage = "Soniox API Key 保存失败（\(status)）"
@@ -48,13 +75,14 @@ final class SonioxCredentialStore: ObservableObject {
         let status = SecItemDelete(Self.baseQuery as CFDictionary)
         if status == errSecSuccess || status == errSecItemNotFound {
             storedAPIKey = ""
+            isLoading = false
             errorMessage = nil
         } else {
             errorMessage = "Soniox API Key 删除失败（\(status)）"
         }
     }
 
-    private static var baseQuery: [String: Any] {
+    private nonisolated static var baseQuery: [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -62,7 +90,7 @@ final class SonioxCredentialStore: ObservableObject {
         ]
     }
 
-    private static func read() -> String? {
+    private nonisolated static func readKeychain() -> String? {
         var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
