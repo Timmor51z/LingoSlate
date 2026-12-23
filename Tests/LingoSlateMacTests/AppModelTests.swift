@@ -518,6 +518,66 @@ final class AppModelTests: XCTestCase {
     }
 
     @MainActor
+    func testSessionIsSavedBeforeTheFirstCaption() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LingoSlateFirstSave-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suiteName = "LingoSlateFirstSaveDefaults-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let model = AppModel(
+            profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+            settingsDefaults: defaults,
+            sessionDirectoryURL: directory,
+            recognitionEngineFactory: { _ in CompletingTestRecognitionEngine() },
+            audioCaptureFactory: { _ in FailingTestAudioCapture() }
+        )
+
+        model.startSession()
+        try await waitUntil { model.lifecycleState == .running }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        var saved: [SessionDocument] = []
+        while saved.isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            saved = try await SessionStore(directoryURL: directory).list()
+        }
+
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertNil(saved.first?.endedAt)
+        model.stopSession()
+        try await waitUntil { model.lifecycleState == .completed }
+    }
+
+    @MainActor
+    func testRecoveredRecordingWithoutASessionAppearsInHistory() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LingoSlateOrphan-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suiteName = "LingoSlateOrphanDefaults-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let sessionID = UUID()
+        try Data(count: 64_000).write(
+            to: directory.appendingPathComponent(
+                ".\(sessionID.uuidString)-\(UUID().uuidString)-16000.pcm"
+            )
+        )
+
+        let model = AppModel(
+            profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+            settingsDefaults: defaults,
+            sessionDirectoryURL: directory
+        )
+        try await waitUntil { model.statusMessage.contains("已恢复") }
+
+        let recovered = try await SessionStore(directoryURL: directory).load(id: sessionID)
+        XCTAssertEqual(recovered.audioFileName, "\(sessionID.uuidString).m4a")
+        XCTAssertNotNil(recovered.failureMessage)
+        XCTAssertNotNil(recovered.endedAt)
+    }
+
+    @MainActor
     func testProcessingModeIsRemembered() throws {
         let suiteName = "LingoSlateProcessingMode-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

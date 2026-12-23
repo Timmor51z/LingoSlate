@@ -262,7 +262,7 @@ public final class MobileSessionController: ObservableObject {
                 case let .failed(message):
                     await self?.fail(message)
                     return
-                case .started, .stopped, .systemAudioMissing:
+                case .started, .stopped, .systemAudioMissing, .inputDeviceChanged:
                     break
                 }
             }

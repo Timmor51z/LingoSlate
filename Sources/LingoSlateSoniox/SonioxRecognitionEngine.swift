@@ -470,17 +470,15 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
         }
         while true {
             consecutiveReconnectAttempts += 1
-            var delay = Duration.milliseconds(
+            let delay = Duration.milliseconds(
                 SonioxReconnectPolicy.delayMilliseconds(
                     forAttempt: consecutiveReconnectAttempts
                 )
             )
-            if let finalizationDeadline {
-                let remaining = clock.now.duration(to: finalizationDeadline)
-                guard remaining > .zero else { throw CancellationError() }
-                delay = min(delay, .seconds(1))
+            try await waitBeforeReconnecting(delay)
+            if let finalizationDeadline, clock.now >= finalizationDeadline {
+                throw CancellationError()
             }
-            try await Task.sleep(for: delay)
 
             let newSocket: URLSessionWebSocketTask
             do {
@@ -504,6 +502,14 @@ public actor SonioxRecognitionEngine: SpeechRecognitionEngine {
             replayQueue = unconfirmedAudio.drain() + replayQueue
             use(newSocket)
             return
+        }
+    }
+
+    /// Ends a long wait early when the user stops, because the last sentences are still due.
+    private func waitBeforeReconnecting(_ delay: Duration) async throws {
+        let start = clock.now
+        while start.duration(to: clock.now) < (isFinalizing ? min(delay, .seconds(1)) : delay) {
+            try await Task.sleep(for: .milliseconds(200))
         }
     }
 

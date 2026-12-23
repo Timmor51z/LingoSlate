@@ -28,6 +28,8 @@ public enum AudioCaptureEvent: Sendable {
     case inputLevel(Float)
     /// Whether the Mac has played nothing yet, which is also how a denied permission looks.
     case systemAudioMissing(Bool)
+    /// The microphone disappeared and recording continues with this one.
+    case inputDeviceChanged(name: String)
     case failed(message: String)
     case stopped
 }
