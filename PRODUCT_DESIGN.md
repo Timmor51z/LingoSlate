@@ -1,5 +1,7 @@
 # LingoSlate Product Design
 
+> **Original design.** The app differs in places: computer audio uses a Core Audio tap instead of ScreenCaptureKit and needs no Screen Recording permission, summaries do not use an on-device model, and saved files are not encrypted. See [MVP_STATUS.md](MVP_STATUS.md) for what exists.
+
 > Product name: LingoSlate. A Mac-first bilingual lecture and meeting companion for international students.
 
 ## 1. Product decision

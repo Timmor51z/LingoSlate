@@ -1,0 +1,48 @@
+name: Build app
+
+# Builds, starts and packages the Mac app for both chips. CI and releases share it, so a release
+# contains exactly what CI has checked.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chip: AppleSilicon
+            runner: macos-26
+            arch: arm64
+          - chip: Intel
+            runner: macos-26-intel
+            arch: x86_64
+    name: ${{ matrix.chip }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      PACKAGE: LingoSlate-macOS-${{ matrix.chip }}.zip
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift package resolve
+      - run: ./scripts/build-macos-app.sh
+      - name: Check the bundle
+        run: |
+          codesign --verify --deep --strict .build/LingoSlate.app
+          test "$(lipo -archs .build/LingoSlate.app/Contents/MacOS/LingoSlate)" = "${{ matrix.arch }}"
+      # Intel has no MLX. On Apple Silicon a missing library would only disable High accuracy.
+      - name: Check the Metal library
+        if: matrix.arch == 'arm64'
+        run: test -s .build/LingoSlate.app/Contents/MacOS/mlx.metallib
+      - run: ditto -c -k --keepParent .build/LingoSlate.app "$PACKAGE"
+      - name: Start and quit the packaged app
+        run: ./scripts/smoke-test-app.sh "$PACKAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ matrix.chip }}
+          path: ${{ env.PACKAGE }}
+          if-no-files-found: error
+          retention-days: 7

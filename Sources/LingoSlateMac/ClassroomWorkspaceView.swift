@@ -64,7 +64,10 @@ struct ClassroomWorkspaceView: View {
             }
         }
         .sheet(isPresented: $isShowingHistory) {
-            SessionHistoryView(directoryURL: model.storedSessionDirectoryURL)
+            SessionHistoryView(
+                directoryURL: model.storedSessionDirectoryURL,
+                retranscribe: model.retranscribe
+            )
         }
     }
 
@@ -169,12 +172,17 @@ struct ClassroomWorkspaceView: View {
         Picker("模式", selection: $model.processingMode) {
             Text("省电").tag(ProcessingMode.local)
             Text("高精度").tag(ProcessingMode.highAccuracy)
+                .selectionDisabled(model.highAccuracyUnavailableReason != nil)
             Text("Soniox").tag(ProcessingMode.soniox)
         }
         .pickerStyle(.segmented)
         .frame(width: 220)
         .disabled(model.isActive || model.isWarmingUp)
-        .help("Soniox 使用云端实时转写与翻译")
+        .help(
+            ["Soniox 使用云端实时转写与翻译", model.highAccuracyUnavailableReason]
+                .compactMap { $0 }
+                .joined(separator: "；")
+        )
     }
 
     private var sessionActions: some View {
@@ -337,6 +345,8 @@ struct ClassroomWorkspaceView: View {
                     .labelsHidden()
                     .frame(width: 220)
 
+                    CopySummaryPromptButton { model.summaryPrompt }
+
                     if model.savedAudioURL != nil {
                         Button(action: model.playSavedAudio) {
                             Image(systemName: "play.circle")
@@ -365,7 +375,8 @@ struct ClassroomWorkspaceView: View {
                         transcript: model.transcript,
                         model: model,
                         followsLatest: model.isActive,
-                        showsTranslation: showsLiveTranslation
+                        showsTranslation: showsLiveTranslation,
+                        labelsSpeakers: model.sessionKind == .meeting
                     )
                 }
             }
@@ -374,7 +385,8 @@ struct ClassroomWorkspaceView: View {
                 transcript: model.transcript,
                 model: model,
                 followsLatest: model.isActive,
-                showsTranslation: showsLiveTranslation
+                showsTranslation: showsLiveTranslation,
+                labelsSpeakers: model.sessionKind == .meeting
             )
         }
     }
@@ -551,12 +563,12 @@ struct SummaryContentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
             SummarySection(
-                title: "课堂概览",
+                title: "内容摘录",
                 systemImage: "text.alignleft",
                 items: summary.overview
             )
             SummarySection(
-                title: "核心概念",
+                title: "反复提到的概念",
                 systemImage: "lightbulb",
                 items: summary.keyConcepts
             )
@@ -672,9 +684,11 @@ private struct TranscriptListView: View {
     let model: AppModel
     let followsLatest: Bool
     let showsTranslation: Bool
+    let labelsSpeakers: Bool
     private let bottomID = "transcript-bottom"
 
     var body: some View {
+        let showsSpeakers = labelsSpeakers && transcript.snapshot.hasSeveralSpeakers
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -693,6 +707,7 @@ private struct TranscriptListView: View {
                             segment: segment,
                             isCurrent: segment.id == transcript.snapshot.finalSegments.last?.id,
                             showsTranslation: showsTranslation,
+                            speaker: showsSpeakers ? segment.speaker : nil,
                             model: model
                         )
                         .id(segment.id)
@@ -743,6 +758,7 @@ private struct SubtitleRow: View {
     let segment: TranscriptSegment
     let isCurrent: Bool
     let showsTranslation: Bool
+    let speaker: String?
     // A plain reference, not a closure, so SwiftUI can skip rows whose values are unchanged.
     let model: AppModel
     @State private var isEditing = false
@@ -757,6 +773,7 @@ private struct SubtitleRow: View {
                     .frame(width: 52, alignment: .leading)
 
                 VStack(alignment: .leading, spacing: 7) {
+                    if let speaker { SpeakerLabel(speaker: speaker) }
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         if isEditing {
                             TextField("英文转写", text: $editedSourceText, axis: .vertical)
@@ -823,6 +840,16 @@ private struct SubtitleRow: View {
         guard !corrected.isEmpty else { return }
         model.correctSegment(id: segment.id, sourceText: corrected)
         isEditing = false
+    }
+}
+
+struct SpeakerLabel: View {
+    let speaker: String
+
+    var body: some View {
+        Text("说话人 \(speaker)")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
     }
 }
 

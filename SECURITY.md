@@ -14,7 +14,7 @@ Include:
 
 ## Credential Model
 
-- The macOS Soniox API key is stored in macOS Keychain.
+- The macOS Soniox API key is stored in macOS Keychain and sent to Soniox only in the `Authorization` header.
 - The iPhone broker token is stored in iOS Keychain.
 - The permanent Soniox key for iPhone belongs only in Cloudflare Worker secrets.
 - Session files must not contain API keys or broker tokens.
@@ -30,7 +30,11 @@ Anyone operating a public hosted broker must add authenticated users, Apple App 
 
 ## Data Handling
 
-Local macOS modes process lecture audio on the Mac after model download. Soniox mode and the iPhone app send live audio and prepared context to Soniox. Recordings and session documents are saved locally by default.
+Local macOS modes process audio on the Mac after model download. Soniox mode and the iPhone app send live audio and prepared context to Soniox. With computer audio as the source, that includes everything the Mac plays.
+
+Recordings and session documents are saved locally as ordinary, unencrypted files. A recording is uploaded only when the user turns on transcription after class or transcribes a session again; the app deletes the upload from Soniox afterwards.
+
+Test builds are signed ad hoc and not notarized. The installer compares the download with a checksum from the same release, which detects a damaged file but does not prove who built it.
 
 Do not submit real classroom recordings or transcripts in bug reports unless every participant has consented and the data has been minimized.
 

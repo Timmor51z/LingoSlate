@@ -182,13 +182,15 @@ public enum CourseTermSeedBuilder {
         "runtime permission",
     ]
 
+    /// Campus vocabulary would only mislead recognition in a meeting.
     public static func suggestions(
         courseName: String,
-        schoolName: String
+        schoolName: String,
+        kind: SessionKind = .lecture
     ) -> [String] {
         var candidates: [String] = []
         let schoolName = schoolName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !schoolName.isEmpty {
+        if kind == .lecture, !schoolName.isEmpty {
             candidates.append(schoolName)
         }
 
@@ -219,7 +221,7 @@ public enum CourseTermSeedBuilder {
             }
         }
 
-        candidates.append(contentsOf: baselineAcademicTerms)
+        if kind == .lecture { candidates.append(contentsOf: baselineAcademicTerms) }
         let lowercaseCourseName = courseName.lowercased()
         if ["cloud", "security", "secure", "cyber"].contains(where: lowercaseCourseName.contains) {
             candidates.append(contentsOf: cloudAndSecurityTerms)

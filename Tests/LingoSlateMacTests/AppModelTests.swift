@@ -461,6 +461,63 @@ final class AppModelTests: XCTestCase {
     }
 
     @MainActor
+    func testRetranscribingASavedSessionReplacesItsCaptions() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LingoSlateOldSession-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suiteName = "LingoSlateOldSessionDefaults-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let session = SessionDocument(
+            configuration: SessionConfiguration(course: Course(name: "Cloud")),
+            audioFileName: "recording.m4a",
+            failureMessage: "字幕中途停止"
+        )
+        let store = SessionStore(directoryURL: directory)
+        try await store.save(session)
+        let model = AppModel(
+            profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+            settingsDefaults: defaults,
+            sessionDirectoryURL: directory,
+            recordingTranscriberFactory: { _ in StubRecordingTranscriber() }
+        )
+
+        do {
+            _ = try await model.retranscribe(session)
+            XCTFail("Expected a missing recording to be reported")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "没有找到这节课堂的录音")
+        }
+
+        try Data("audio".utf8).write(to: directory.appendingPathComponent("recording.m4a"))
+        let updated = try await model.retranscribe(session)
+        let saved = try await store.load(id: session.id)
+        XCTAssertEqual(saved.segments.map(\.sourceText), ["From the recording."])
+        XCTAssertEqual(saved.segments.map(\.translatedText), ["来自录音。"])
+        XCTAssertNil(saved.failureMessage)
+        XCTAssertEqual(updated.segments, saved.segments)
+    }
+
+    @MainActor
+    func testPlaybackFollowsTheCaptions() {
+        let segments = [0.0, 10, 20].map { start in
+            TranscriptSegment(
+                startTime: start,
+                endTime: start + 5,
+                sourceText: "Caption",
+                state: .final,
+                provider: "test"
+            )
+        }
+
+        XCTAssertEqual(SessionAudioPlayer.segmentID(at: 12, in: segments), segments[1].id)
+        XCTAssertEqual(SessionAudioPlayer.segmentID(at: 18, in: segments), segments[1].id)
+        XCTAssertEqual(SessionAudioPlayer.segmentID(at: 20, in: segments), segments[2].id)
+        XCTAssertNil(SessionAudioPlayer.segmentID(at: 1, in: []))
+    }
+
+    @MainActor
     func testSessionIsSavedBeforeTheFirstCaption() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("LingoSlateFirstSave-\(UUID().uuidString)")
@@ -535,6 +592,35 @@ final class AppModelTests: XCTestCase {
         makeModel().processingMode = .soniox
 
         XCTAssertEqual(makeModel().processingMode, .soniox)
+    }
+
+    @MainActor
+    func testRememberedHighAccuracyIsReplacedWhereItCannotRun() throws {
+        let suiteName = "LingoSlateHighAccuracy-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let credentials = SonioxCredentialStore()
+        let makeModel = { (reason: String?) in
+            AppModel(
+                profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+                sonioxCredentialStore: credentials,
+                settingsDefaults: defaults,
+                highAccuracyUnavailableReason: reason
+            )
+        }
+        makeModel(nil).processingMode = .highAccuracy
+
+        XCTAssertEqual(makeModel(nil).processingMode, .highAccuracy)
+
+        // Without a key the replacement must stay on this Mac.
+        let expected: ProcessingMode = credentials.hasAPIKey ? .soniox : .local
+        let model = makeModel("不支持高精度")
+        XCTAssertEqual(model.processingMode, expected)
+        XCTAssertTrue(model.statusMessage.hasPrefix("不支持高精度"))
+
+        let nextLaunch = makeModel("不支持高精度")
+        XCTAssertEqual(nextLaunch.processingMode, expected)
+        XCTAssertEqual(nextLaunch.statusMessage, "就绪")
     }
 
     @MainActor

@@ -10,6 +10,7 @@ private enum SessionHistorySurface: Hashable {
 struct SessionHistoryView: View {
     let directoryURL: URL
     private let store: SessionStore
+    private let retranscribe: (SessionDocument) async throws -> SessionDocument
 
     @Environment(\.dismiss) private var dismiss
 
@@ -21,8 +22,12 @@ struct SessionHistoryView: View {
     @State private var errorMessage: String?
     @State private var pendingDeletion: SessionDocument?
 
-    init(directoryURL: URL) {
+    init(
+        directoryURL: URL,
+        retranscribe: @escaping (SessionDocument) async throws -> SessionDocument
+    ) {
         self.directoryURL = directoryURL
+        self.retranscribe = retranscribe
         store = SessionStore(directoryURL: directoryURL)
     }
 
@@ -58,6 +63,12 @@ struct SessionHistoryView: View {
                     session: selectedSession,
                     directoryURL: directoryURL,
                     surface: $surface,
+                    retranscribe: retranscribe,
+                    onUpdate: { updated in
+                        guard let index = sessions.firstIndex(where: { $0.id == updated.id })
+                        else { return }
+                        sessions[index] = updated
+                    },
                     onDelete: { pendingDeletion = selectedSession }
                 )
                 .id(selectedSession.id)
@@ -213,7 +224,13 @@ private struct SessionHistoryDetail: View {
     let session: SessionDocument
     let directoryURL: URL
     @Binding var surface: SessionHistorySurface
+    let retranscribe: (SessionDocument) async throws -> SessionDocument
+    let onUpdate: (SessionDocument) -> Void
     let onDelete: () -> Void
+    @StateObject private var player = SessionAudioPlayer()
+    @State private var markerFilter: MarkerKind?
+    @State private var isConfirmingRetranscription = false
+    @State private var retranscriptionTask: Task<Void, Never>?
     @State private var isExporting = false
     @State private var exportAlert: SessionExportAlert?
 
@@ -241,10 +258,17 @@ private struct SessionHistoryDetail: View {
                     .disabled(isExporting)
                     .help("导出听力练习包")
                     if let audioURL {
-                        Button(action: { NSWorkspace.shared.open(audioURL) }) {
-                            Image(systemName: "play.circle")
+                        Button(action: { isConfirmingRetranscription = true }) {
+                            if retranscriptionTask == nil {
+                                Image(systemName: "waveform.badge.magnifyingglass")
+                            } else {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
                         }
-                        .help("播放录音")
+                        .frame(width: 20, height: 20)
+                        .disabled(retranscriptionTask != nil)
+                        .help("用 Soniox 重新转写录音")
                         Button(action: { NSWorkspace.shared.activateFileViewerSelecting([audioURL]) }) {
                             Image(systemName: "folder")
                         }
@@ -262,15 +286,43 @@ private struct SessionHistoryDetail: View {
                         .foregroundStyle(.orange)
                 }
 
-                Picker("内容", selection: $surface) {
-                    Text("摘要").tag(SessionHistorySurface.summary)
-                    Text("双语全文").tag(SessionHistorySurface.transcript)
+                if retranscriptionTask != nil {
+                    Text("正在重新转写，关闭这个窗口或切换课堂会取消")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 240)
+
+                HStack(spacing: 12) {
+                    Picker("内容", selection: $surface) {
+                        Text("摘要").tag(SessionHistorySurface.summary)
+                        Text("双语全文").tag(SessionHistorySurface.transcript)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 240)
+
+                    if surface == .transcript, !session.markers.isEmpty {
+                        Picker("标记", selection: $markerFilter) {
+                            Text("全部字幕").tag(nil as MarkerKind?)
+                            ForEach(MarkerKind.allCases.filter(hasMarker), id: \.self) { kind in
+                                Text("只看\(kind.title)").tag(Optional(kind))
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 120)
+                    }
+
+                    if !session.segments.isEmpty {
+                        CopySummaryPromptButton { SummaryPrompt.make(for: session) }
+                    }
+                }
             }
             .padding(20)
+
+            if audioURL != nil {
+                Divider()
+                SessionPlayerBar(player: player)
+            }
 
             Divider()
 
@@ -281,12 +333,52 @@ private struct SessionHistoryDetail: View {
                 historyTranscript
             }
         }
+        .onAppear { player.load(audioURL, segments: session.segments) }
+        .onChange(of: session.segments) {
+            player.load(audioURL, segments: session.segments)
+        }
+        .onDisappear {
+            player.stop()
+            retranscriptionTask?.cancel()
+        }
+        .confirmationDialog(
+            "用 Soniox 重新转写这份录音？",
+            isPresented: $isConfirmingRetranscription
+        ) {
+            Button("上传并重新转写", action: startRetranscription)
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(
+                "录音会上传到 Soniox，处理完即删除，按时长收费。现在的字幕会被替换，"
+                    + "包括你手动修正过的内容；旧版本会备份在记录文件夹里。"
+            )
+        }
         .alert(item: $exportAlert) { alert in
             Alert(
                 title: Text(alert.title),
                 message: Text(alert.message),
                 dismissButton: .default(Text("好"))
             )
+        }
+    }
+
+    private func hasMarker(_ kind: MarkerKind) -> Bool {
+        session.markers.contains { $0.kind == kind }
+    }
+
+    private func startRetranscription() {
+        retranscriptionTask = Task {
+            do {
+                onUpdate(try await retranscribe(session))
+            } catch {
+                if !Task.isCancelled {
+                    exportAlert = SessionExportAlert(
+                        title: "没有完成重新转写",
+                        message: error.localizedDescription
+                    )
+                }
+            }
+            retranscriptionTask = nil
         }
     }
 
@@ -333,22 +425,45 @@ private struct SessionHistoryDetail: View {
     }
 
     private var historyTranscript: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                if session.segments.isEmpty {
-                    ContentUnavailableView(
-                        "暂无字幕",
-                        systemImage: "captions.bubble"
-                    )
-                    .frame(maxWidth: .infinity, minHeight: 360)
-                } else {
-                    ForEach(session.segments) { segment in
-                        HistoryTranscriptRow(segment: segment)
+        let markers = MarkerPlacement.markersBySegment(
+            session.markers,
+            segments: session.segments
+        )
+        let segments = session.segments.filter { segment in
+            markerFilter == nil || markers[segment.id]?.contains { $0.kind == markerFilter } == true
+        }
+        let showsSpeakers = session.showsSpeakers
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if segments.isEmpty {
+                        ContentUnavailableView(
+                            "暂无字幕",
+                            systemImage: "captions.bubble"
+                        )
+                        .frame(maxWidth: .infinity, minHeight: 360)
+                    } else {
+                        ForEach(segments) { segment in
+                            HistoryTranscriptRow(
+                                segment: segment,
+                                markers: markers[segment.id] ?? [],
+                                speaker: showsSpeakers ? segment.speaker : nil,
+                                isCurrent: segment.id == player.currentSegmentID,
+                                play: audioURL == nil
+                                    ? nil
+                                    : { player.play(from: segment.startTime) }
+                            )
+                            .id(segment.id)
+                        }
                     }
                 }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 18)
             }
-            .padding(.horizontal, 28)
-            .padding(.vertical, 18)
+            .onChange(of: player.currentSegmentID) { _, id in
+                guard player.isPlaying, let id else { return }
+                withAnimation { proxy.scrollTo(id, anchor: .center) }
+            }
         }
     }
 
@@ -403,14 +518,28 @@ private struct SessionExportAlert: Identifiable {
 
 private struct HistoryTranscriptRow: View {
     let segment: TranscriptSegment
+    let markers: [SessionMarker]
+    let speaker: String?
+    let isCurrent: Bool
+    let play: (() -> Void)?
 
     var body: some View {
         HStack(alignment: .top, spacing: 16) {
-            Text(timestamp(segment.startTime))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.tertiary)
-                .frame(width: 48, alignment: .leading)
+            Button(action: { play?() }) {
+                Label(timestamp(segment.startTime), systemImage: "play.fill")
+                    .font(.caption.monospacedDigit())
+            }
+            .buttonStyle(.borderless)
+            .disabled(play == nil)
+            .help("从这里播放")
+            .frame(width: 64, alignment: .leading)
             VStack(alignment: .leading, spacing: 6) {
+                if let speaker { SpeakerLabel(speaker: speaker) }
+                ForEach(markers) { marker in
+                    Label(marker.kind.title, systemImage: marker.kind.systemImage)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 Text(segment.sourceText)
                     .font(.body)
                     .textSelection(.enabled)
@@ -427,12 +556,28 @@ private struct HistoryTranscriptRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 12)
+        .padding(.horizontal, 8)
+        .background(
+            isCurrent ? Color.accentColor.opacity(0.12) : .clear,
+            in: RoundedRectangle(cornerRadius: 6)
+        )
         .overlay(alignment: .bottom) { Divider() }
     }
 
     private func timestamp(_ time: TimeInterval) -> String {
         let seconds = max(0, Int(time))
         return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+private extension MarkerKind {
+    var systemImage: String {
+        switch self {
+        case .bookmark: return "bookmark.fill"
+        case .important: return "star.fill"
+        case .question: return "questionmark.circle.fill"
+        case .actionItem: return "checkmark.circle.fill"
+        }
     }
 }
 

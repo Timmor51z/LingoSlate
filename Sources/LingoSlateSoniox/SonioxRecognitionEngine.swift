@@ -670,7 +670,6 @@ enum SonioxStartRequestBuilder {
             "audio_format": "pcm_s16le",
             "sample_rate": Int(SonioxRecognitionEngine.sampleRate),
             "num_channels": 1,
-            "enable_speaker_diarization": true,
             "enable_endpoint_detection": true,
         ]
         request.merge(sharedOptions(configuration: configuration)) { _, new in new }
@@ -683,6 +682,7 @@ enum SonioxStartRequestBuilder {
             "language_hints": ["en", "zh"],
             "language_hints_strict": true,
             "enable_language_identification": true,
+            "enable_speaker_diarization": configuration.identifiesSpeakers,
             "client_reference_id": "lingoslate",
         ]
         if let targetLanguage = configuration.translationTargetLanguage {

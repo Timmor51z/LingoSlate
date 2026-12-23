@@ -13,7 +13,7 @@ Ask for permission where required and follow the rules of the classroom, workpla
 | Mode | Best for | Trade-off |
 | --- | --- | --- |
 | Energy-saving | Battery life, smaller download, ordinary speech | Lower recognition accuracy on difficult accents and technical lectures |
-| High accuracy | Technical lectures, difficult accents, post-class refinement | Larger downloads, more memory, longer warmup and finalization |
+| High accuracy | Technical lectures, difficult accents, post-class refinement | Apple Silicon only; larger downloads, more memory, longer warmup and finalization |
 | Soniox | Lowest setup burden and strongest cloud recognition | Requires internet, Soniox credit, and cloud audio processing |
 
 The iPhone app uses Soniox in the current release.
@@ -35,6 +35,20 @@ Use course warmup on macOS when you have time before class. It prepares terms an
 
 ## 2. macOS First Run
 
+### Install or update
+
+1. End any running session and quit LingoSlate.
+2. Open the [Releases page](https://github.com/Timmor51z/LingoSlate/releases) and choose the newest version.
+3. Copy the install command from its notes and run it in Terminal.
+
+The command works on Apple Silicon and Intel Macs. It installs the app in `~/Applications` and keeps the version it replaces as `LingoSlate-previous.app`. A copy in the main Applications folder is not replaced; delete it yourself, or you may open the old version by mistake.
+
+Your sessions and settings stay in place. After an update macOS may ask again for the microphone, for system audio recording, and for the saved Soniox key.
+
+Soniox users must install version 0.2.0 or later before 15 January 2027. Older versions can no longer connect after that. The iPhone app has the same deadline: build and install it again from the current source.
+
+### Set up
+
 1. Open LingoSlate.
 2. Allow microphone access.
 3. Choose **Lecture** or **Meeting**.
@@ -46,6 +60,8 @@ Use course warmup on macOS when you have time before class. It prepares terms an
 An iPhone Continuity microphone may appear as an input device when macOS makes it available. Select it explicitly if you intend to use it; otherwise choose the MacBook or an external microphone.
 
 If you select Soniox, save your API key in profile settings first.
+
+**High accuracy** is greyed out on Intel Macs, and in builds made without the Metal Toolchain. If it was your last mode, LingoSlate changes to Soniox when a key is saved and to Energy-saving otherwise, and says so in the status bar. Energy-saving has not been verified on Intel, so use Soniox there.
 
 ## 3. During a Session
 
@@ -69,6 +85,10 @@ Turn off **Show Chinese** to practise listening with English-only subtitles. Tra
 During a session select the picture-in-picture button, or press ⇧⌘M. The main window moves to the Dock and a caption strip stays above other apps, including full-screen meetings. Drag it anywhere, resize it from its edges, and use its menu to change the text size or hide the English line.
 
 If you share your entire screen, others see the strip too; share a single window or tab instead.
+
+### Lecture or meeting
+
+Choose **会议** for meetings. Campus vocabulary and your school name are then not sent to Soniox, and captions show **说话人 1**, **说话人 2** when Soniox hears more than one speaker. The numbers can change after a network interruption.
 
 ### Caption a meeting with headphones on
 
@@ -114,18 +134,21 @@ You can:
 
 - search saved sessions;
 - switch between summary and bilingual transcript;
-- play the recording;
+- play the recording in place, from any caption, at 0.75× to 2× speed;
+- see your markers and show only the captions you marked;
+- copy the transcript with instructions for a summary, ready to paste into Claude;
+- transcribe the recording again with Soniox, which uploads it and costs extra;
 - reveal the recording in Finder;
 - export a listening-practice package; and
 - delete the session and its linked recording.
 
-The listening-practice export contains, when audio is available:
+The listening-practice export is a folder with these files, named after the session:
 
 ```text
-recording.m4a
-english.srt
-bilingual.srt
-transcript.txt
+<session>.m4a              when audio is available
+<session>-English.srt
+<session>-Bilingual.srt
+<session>-Bilingual.txt
 ```
 
 Session files are stored locally under:
@@ -135,6 +158,10 @@ Session files are stored locally under:
 ```
 
 Do not edit session JSON while LingoSlate is running.
+
+The built-in summary only lists excerpts, repeated terms, and likely tasks; it does not write a real summary.
+
+Transcribing again replaces the captions, including your corrections. The previous version stays in the session folder with the extension `.json.bak`.
 
 ## 6. iPhone Setup and Use
 
@@ -155,14 +182,14 @@ Open **History** to review, play, share, or delete saved mobile sessions.
 
 ### macOS local modes
 
-- Microphone audio is processed locally after models are downloaded.
+- Audio from the microphone or the computer is processed locally after models are downloaded.
 - Recording, transcript, translation, and summary remain on the Mac.
 - Apple and model-hosting services may be contacted for required language assets and model downloads.
 
 ### Soniox mode
 
-- Live microphone audio, your school name, and the course details you enter are sent to Soniox.
-- The saved recording is uploaded only if you turn on transcription after class.
+- Live audio from the selected source and the course details you enter are sent to Soniox. Your school name is sent for lectures but not for meetings.
+- The saved recording is uploaded only if you turn on transcription after class or choose to transcribe a session again in History.
 - Prepared course context and approved terminology may be sent with the stream.
 - The local app stores the recording, transcript, and summary.
 - Consult Soniox terms and privacy information before use.
@@ -174,6 +201,10 @@ Open **History** to review, play, share, or delete saved mobile sessions.
 - The permanent iPhone Soniox key belongs only in Worker secrets.
 
 ## 8. Troubleshooting
+
+### High accuracy cannot be selected
+
+It needs an Apple Silicon Mac and a build that includes the Metal library. Point at the mode picker to see which one is missing.
 
 ### No microphone activity
 
@@ -207,4 +238,4 @@ If the microphone disappears during a class, for example because a headset runs 
 
 During a class the recording is stored uncompressed, about 350 MB per hour with a 48 kHz microphone. It is converted to a much smaller M4A when the class ends.
 
-Recordings use approximately 22 MB per hour, while optional models use several gigabytes. Export sessions you need, delete sessions from History, and remove model caches only when you are prepared to download them again.
+Saved recordings use about 29 MB per hour with a 48 kHz microphone, while optional models use several gigabytes. Export sessions you need, delete sessions from History, and remove model caches only when you are prepared to download them again.

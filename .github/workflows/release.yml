@@ -1,0 +1,39 @@
+name: Release
+
+# A tag such as v0.2.0-beta.2 publishes builds for Apple Silicon and Intel, once both have
+# started successfully. Creating the release on GitHub also creates the tag; the files are then
+# added to that release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    uses: ./.github/workflows/build-app.yml
+
+  publish:
+    needs: app
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: app-*
+          path: dist
+          merge-multiple: true
+      - run: ./scripts/make-installer.sh "$GITHUB_REF_NAME" dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
+              --title "LingoSlate $GITHUB_REF_NAME" --notes ""
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --notes "Test build for Macs with Apple Silicon or Intel and macOS 15 or later. It is not notarized. High accuracy mode needs Apple Silicon. Install: \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh | zsh\`"

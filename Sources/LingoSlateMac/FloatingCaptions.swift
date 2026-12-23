@@ -117,7 +117,9 @@ struct FloatingCaptionView: View {
                 segments: FloatingCaptionContent.latestSegments(in: transcript.snapshot),
                 notice: notice,
                 fontSize: fontSize,
-                showsEnglish: showsEnglish
+                showsEnglish: showsEnglish,
+                showsSpeakers: model.sessionKind == .meeting
+                    && transcript.snapshot.hasSeveralSpeakers
             )
             .contentShape(Rectangle())
             .gesture(WindowDragGesture())
@@ -172,6 +174,7 @@ struct FloatingCaptionContent: View {
     let notice: String?
     let fontSize: Double
     let showsEnglish: Bool
+    var showsSpeakers = false
 
     /// Enough to finish reading the previous sentence while the next one appears.
     static func latestSegments(in snapshot: TranscriptSnapshot) -> [TranscriptSegment] {
@@ -204,6 +207,7 @@ struct FloatingCaptionContent: View {
 
     private func caption(_ segment: TranscriptSegment, isCurrent: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
+            if showsSpeakers, let speaker = segment.speaker { SpeakerLabel(speaker: speaker) }
             if let translatedText = segment.translatedText {
                 Text(translatedText)
                     .font(.system(size: fontSize, weight: .semibold))

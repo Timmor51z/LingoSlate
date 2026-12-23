@@ -1,6 +1,6 @@
 # LingoSlate Deployment Guide
 
-This guide covers source builds for macOS and iPhone, optional Soniox configuration, and deployment of the self-hosted Soniox credential broker.
+To install a finished build on a Mac, follow the [User Guide](USER_GUIDE.md) instead. This guide covers source builds for macOS and iPhone, optional Soniox configuration, and deployment of the self-hosted Soniox credential broker.
 
 ## 1. Choose a Deployment Path
 
@@ -17,7 +17,7 @@ The repository does not provide a shared Soniox account or production authentica
 
 ### Apple development
 
-- Apple Silicon Mac recommended.
+- Apple Silicon or Intel Mac. High accuracy mode needs Apple Silicon.
 - macOS 15 or later.
 - Xcode 26 or later with Swift 6.2.
 - At least 8 GB free while compiling dependencies; approximately 4 GB for optional runtime models.
@@ -70,12 +70,22 @@ open .build/LingoSlate.app
 The script:
 
 1. Builds the `LingoSlateMac` Swift package product.
-2. Builds or locates the MLX Metal library, or skips it on Intel Macs and without the Metal Toolchain. High accuracy mode does not work without it.
+2. Builds or locates the MLX Metal library, or skips it on Intel Macs and without the Metal Toolchain. The app then disables High accuracy mode.
 3. Generates the macOS icon set.
 4. Creates `.build/LingoSlate.app`.
 5. Applies an ad-hoc local signature.
 
 The resulting bundle is suitable for local development. It is not notarized for general distribution.
+
+### Publish a test release
+
+Pushing a tag such as `v0.2.0-beta.2` builds the app for Apple Silicon and Intel, starts each build once, and publishes both with one installer. The installer picks the build for the Mac it runs on and keeps the previous version:
+
+```bash
+curl -fsSL https://github.com/Timmor51z/LingoSlate/releases/download/<tag>/install.sh | zsh
+```
+
+See [Maintaining LingoSlate](MAINTAINING.md) for merging, tagging, and the checks before a release.
 
 ### Model cache locations
 
@@ -220,6 +230,7 @@ npm test
 
 Then verify manually:
 
+- the [checks on a real Mac](MAINTAINING.md#4-check-on-a-real-mac) pass on Apple Silicon and Intel;
 - microphone permission is requested and audio level moves;
 - a short session produces English and Chinese text;
 - ending a session creates a JSON document and M4A recording;
@@ -236,9 +247,9 @@ Then verify manually:
 
 Point `xcode-select` or `DEVELOPER_DIR` at a complete Xcode installation, not `/Library/Developer/CommandLineTools`.
 
-### MLX cannot find its Metal library
+### High accuracy is greyed out
 
-Install the Metal Toolchain and rerun `./scripts/build-macos-app.sh`.
+On Apple Silicon the build has no Metal library. Install the Metal Toolchain and rerun `./scripts/build-macos-app.sh`. Intel Macs do not support this mode.
 
 ### First local start takes several minutes
 

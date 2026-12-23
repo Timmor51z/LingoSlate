@@ -74,6 +74,8 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var isTestingMicrophone = false
 
+    /// Set when this Mac or this build cannot run High accuracy.
+    let highAccuracyUnavailableReason: String?
     let inputLevelMeter = InputLevelMeter()
     let transcript = LiveTranscript()
     private(set) var snapshot = TranscriptSnapshot() {
@@ -170,6 +172,8 @@ final class AppModel: ObservableObject {
         profileStore: UserProfileStore = UserProfileStore(),
         sonioxCredentialStore: SonioxCredentialStore? = nil,
         settingsDefaults: UserDefaults = .standard,
+        highAccuracyUnavailableReason: String? = TranslateGemmaTranslationEngine
+            .unavailableReason,
         sessionDirectoryURL: URL? = nil,
         postClassAudioBuffer: SessionAudioBuffer = SessionAudioBuffer(),
         recognitionEngineFactory: @escaping (LocalRecognitionProfile) -> any SpeechRecognitionEngine = {
@@ -192,6 +196,7 @@ final class AppModel: ObservableObject {
         self.profileStore = profileStore
         self.sonioxCredentialStore = sonioxCredentialStore ?? SonioxCredentialStore()
         self.settingsDefaults = settingsDefaults
+        self.highAccuracyUnavailableReason = highAccuracyUnavailableReason
         correctionStore = TranscriptCorrectionStore(defaults: settingsDefaults)
         self.sessionDirectoryURL = sessionDirectoryURL
         self.postClassAudioBuffer = postClassAudioBuffer
@@ -209,7 +214,17 @@ final class AppModel: ObservableObject {
         sessionStore = SessionStore(directoryURL: sessionDirectoryURL)
         if let storedMode = settingsDefaults.string(forKey: Self.processingModeKey)
             .flatMap(ProcessingMode.init(rawValue:)) {
-            processingMode = storedMode
+            if storedMode == .highAccuracy, let highAccuracyUnavailableReason {
+                // Audio that stayed on this Mac must not go to the cloud unless the user has
+                // set that up.
+                let usesSoniox = self.sonioxCredentialStore.hasAPIKey
+                processingMode = usesSoniox ? .soniox : .local
+                settingsDefaults.set(processingMode.rawValue, forKey: Self.processingModeKey)
+                statusMessage = "\(highAccuracyUnavailableReason)，"
+                    + "已改用“\(usesSoniox ? "Soniox" : "省电")”"
+            } else {
+                processingMode = storedMode
+            }
         }
         Task { [weak self] in
             await self?.recoverInterruptedSessions()
@@ -394,22 +409,18 @@ final class AppModel: ObservableObject {
                 refinementPolicy: .contextualAndPostClass
             )
             : translationEngine
-        let approvedTerms = RegionalAcademicGlossary.approvedTerms(
-            for: profileStore.profile
-        ) + CourseTranslationGlossary.approvedTerms(for: course)
+        let recognitionConfiguration = makeRecognitionConfiguration(
+            course: course,
+            kind: sessionKind,
+            translatesInCloud: processingMode == .soniox
+        )
+        let approvedTerms = recognitionConfiguration.approvedTerms
         let pipeline = SubtitlePipeline(
             course: course,
             translationEngine: sessionTranslationEngine,
             approvedTerms: approvedTerms,
             recognitionCorrections: correctionStore.approvedTerms(for: course),
             matchesTermsFuzzily: processingMode != .soniox
-        )
-        let recognitionConfiguration = RecognitionConfiguration(
-            course: course,
-            approvedTerms: approvedTerms,
-            translationTargetLanguage: processingMode == .soniox ? "zh" : nil,
-            recognitionHints: correctionStore.recognitionHints(for: course),
-            organizationName: profileStore.profile.schoolName
         )
         if processingMode != .soniox {
             translationEngine.activate(retryIfFailed: true)
@@ -612,6 +623,76 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func makeRecognitionConfiguration(
+        course: Course,
+        kind: SessionKind,
+        translatesInCloud: Bool
+    ) -> RecognitionConfiguration {
+        let isLecture = kind == .lecture
+        let campusTerms = isLecture
+            ? RegionalAcademicGlossary.approvedTerms(for: profileStore.profile)
+            : []
+        return RecognitionConfiguration(
+            course: course,
+            approvedTerms: campusTerms + CourseTranslationGlossary.approvedTerms(for: course),
+            translationTargetLanguage: translatesInCloud ? "zh" : nil,
+            recognitionHints: correctionStore.recognitionHints(for: course),
+            organizationName: isLecture ? profileStore.profile.schoolName : nil,
+            identifiesSpeakers: !isLecture
+        )
+    }
+
+    var summaryPrompt: String? {
+        currentDocument.map { SummaryPrompt.make(for: $0) }
+    }
+
+    /// Replaces a saved session's captions with a new transcript of its recording.
+    func retranscribe(_ session: SessionDocument) async throws -> SessionDocument {
+        guard let audioFileName = session.audioFileName else {
+            throw SessionRetranscriptionError.noRecording
+        }
+        let audioURL = sessionDirectoryURL.appendingPathComponent(
+            URL(fileURLWithPath: audioFileName).lastPathComponent
+        )
+        guard FileManager.default.fileExists(atPath: audioURL.path) else {
+            throw SessionRetranscriptionError.noRecording
+        }
+        let course = session.configuration.course
+        let configuration = makeRecognitionConfiguration(
+            course: course,
+            kind: session.configuration.kind,
+            translatesInCloud: true
+        )
+        let results = try await recordingTranscriberFactory(
+            sonioxCredentialStore.effectiveAPIKey
+        ).transcribe(fileURL: audioURL, configuration: configuration)
+        try Task.checkCancellation()
+
+        let pipeline = SubtitlePipeline(
+            course: course,
+            translationEngine: translationEngine,
+            approvedTerms: configuration.approvedTerms,
+            recognitionCorrections: correctionStore.approvedTerms(for: course),
+            matchesTermsFuzzily: false
+        )
+        guard await pipeline.replaceFinalTranscript(withTranslated: results) else {
+            throw SessionRetranscriptionError.noSpeech
+        }
+        await pipeline.retranslateMissing()
+        _ = await pipeline.finishPendingTranslations(timeout: .seconds(30))
+
+        var updated = session
+        updated.segments = await pipeline.currentSnapshot().finalSegments
+        updated.summary = DeterministicSummaryEngine.makeSummary(for: updated)
+        updated.processedAt = Date()
+        updated.failureMessage = nil
+        updated.isPostProcessingComplete = true
+        // The main window may still show this session and would save its old captions again.
+        if currentDocument?.id == session.id { resetForNextSession() }
+        try await sessionStore.replace(updated)
+        return updated
+    }
+
     func stopSession() {
         stopSession(endedAt: Date(), completionNotice: nil)
     }
@@ -743,6 +824,7 @@ final class AppModel: ObservableObject {
             ? .highAccuracy
             : .energySaver
         let profile = profileStore.profile
+        let kind = sessionKind
         let course = Course(
             name: preparedCourseName,
             lecturerNames: lecturerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -808,7 +890,8 @@ final class AppModel: ObservableObject {
                 self.mergePreparedTerms(
                     CourseTermSeedBuilder.suggestions(
                         courseName: preparedCourseName,
-                        schoolName: profile.schoolName
+                        schoolName: profile.schoolName,
+                        kind: kind
                     )
                 )
                 let actualTerms = self.parsedCourseTerms
@@ -1769,6 +1852,20 @@ final class AppModel: ObservableObject {
             translationOptimizationCompleted: translationOptimizationCompleted
         )
         postClassTask = nil
+    }
+}
+
+enum SessionRetranscriptionError: LocalizedError {
+    case noRecording
+    case noSpeech
+
+    var errorDescription: String? {
+        switch self {
+        case .noRecording:
+            return "没有找到这节课堂的录音"
+        case .noSpeech:
+            return "录音中没有识别到语音，已保留原来的字幕"
+        }
     }
 }
 

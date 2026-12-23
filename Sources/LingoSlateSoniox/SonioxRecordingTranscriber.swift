@@ -193,6 +193,7 @@ public struct SonioxRecordingTranscriber: RecordingTranscriptionEngine {
         var text: String
         var startMilliseconds: Double?
         var endMilliseconds: Double?
+        var speaker: String?
         var language: String?
         var translationStatus: String?
         var sourceLanguage: String?
@@ -201,6 +202,7 @@ public struct SonioxRecordingTranscriber: RecordingTranscriptionEngine {
             case text
             case startMilliseconds = "start_ms"
             case endMilliseconds = "end_ms"
+            case speaker
             case language
             case translationStatus = "translation_status"
             case sourceLanguage = "source_language"
@@ -212,7 +214,7 @@ public struct SonioxRecordingTranscriber: RecordingTranscriptionEngine {
                 startMilliseconds: startMilliseconds,
                 endMilliseconds: endMilliseconds,
                 isFinal: true,
-                speaker: nil,
+                speaker: speaker,
                 language: language,
                 translationStatus: translationStatus,
                 sourceLanguage: sourceLanguage
@@ -233,12 +235,19 @@ enum SonioxTranscriptSegmenter {
         )
         var events: [SonioxAssembledEvent] = []
         var run: [SonioxToken] = []
+        var currentSpeaker: String?
         for token in tokens {
             let isTranslation = token.translationStatus == "translation"
             if let last = run.last, (last.translationStatus == "translation") != isTranslation {
                 events += assembler.consume(SonioxResponse(tokens: run))
                 run.removeAll(keepingCapacity: true)
+                // Everything so far is translated, so the next speaker can start a caption.
+                if !isTranslation, let speaker = token.speaker, let currentSpeaker,
+                   speaker != currentSpeaker, let finished = assembler.finish() {
+                    events.append(finished)
+                }
             }
+            if !isTranslation, let speaker = token.speaker { currentSpeaker = speaker }
             run.append(token)
         }
         if !run.isEmpty { events += assembler.consume(SonioxResponse(tokens: run)) }

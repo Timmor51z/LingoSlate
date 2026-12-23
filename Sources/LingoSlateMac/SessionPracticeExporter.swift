@@ -94,8 +94,13 @@ enum SessionPracticeExporter {
             session.startedAt.formatted(date: .long, time: .shortened),
             "",
         ]
+        let showsSpeakers = session.showsSpeakers
         for segment in eligibleSegments(in: session) {
-            lines.append("[\(plainTimestamp(segment.startTime))] \(normalizedCaptionText(segment.sourceText))")
+            let speaker = showsSpeakers ? segment.speaker.map { "说话人 \($0)：" } ?? "" : ""
+            lines.append(
+                "[\(plainTimestamp(segment.startTime))] \(speaker)"
+                    + normalizedCaptionText(segment.sourceText)
+            )
             if let translated = segment.translatedText,
                !translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 lines.append(normalizedCaptionText(translated))
