@@ -26,6 +26,17 @@ public actor SessionStore {
         try data.write(to: fileURL(for: document.id), options: .atomic)
     }
 
+    /// Keeps the previous version next to the file, for changes the user cannot undo.
+    public func replace(_ document: SessionDocument) throws {
+        let currentURL = fileURL(for: document.id)
+        let backupURL = backupURL(for: document.id)
+        if FileManager.default.fileExists(atPath: currentURL.path) {
+            try? FileManager.default.removeItem(at: backupURL)
+            try FileManager.default.copyItem(at: currentURL, to: backupURL)
+        }
+        try save(document)
+    }
+
     public func load(id: UUID) throws -> SessionDocument {
         let data = try Data(contentsOf: fileURL(for: id))
         return try decoder.decode(SessionDocument.self, from: data)
@@ -53,6 +64,7 @@ public actor SessionStore {
     public func delete(id: UUID) throws {
         let document = try load(id: id)
         try FileManager.default.removeItem(at: fileURL(for: id))
+        try? FileManager.default.removeItem(at: backupURL(for: id))
 
         guard let audioFileName = document.audioFileName,
               URL(fileURLWithPath: audioFileName).lastPathComponent == audioFileName else {
@@ -60,6 +72,11 @@ public actor SessionStore {
         }
         let audioURL = directoryURL.appendingPathComponent(audioFileName)
         try? FileManager.default.removeItem(at: audioURL)
+    }
+
+    /// The extension keeps it out of `list()`.
+    private func backupURL(for id: UUID) -> URL {
+        fileURL(for: id).appendingPathExtension("bak")
     }
 
     private func fileURL(for id: UUID) -> URL {

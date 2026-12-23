@@ -57,6 +57,7 @@ public struct RecognitionConfiguration: Sendable {
     /// Words the user has corrected before; providers with custom vocabulary listen for them.
     public var recognitionHints: [String]
     public var organizationName: String?
+    public var identifiesSpeakers: Bool
 
     public init(
         course: Course,
@@ -64,7 +65,8 @@ public struct RecognitionConfiguration: Sendable {
         approvedTerms: [GlossaryTerm] = [],
         translationTargetLanguage: String? = nil,
         recognitionHints: [String] = [],
-        organizationName: String? = nil
+        organizationName: String? = nil,
+        identifiesSpeakers: Bool = false
     ) {
         self.course = course
         self.language = language
@@ -74,6 +76,7 @@ public struct RecognitionConfiguration: Sendable {
             .nilIfBlank
         self.recognitionHints = recognitionHints
         self.organizationName = organizationName?.nilIfBlank
+        self.identifiesSpeakers = identifiesSpeakers
     }
 }
 

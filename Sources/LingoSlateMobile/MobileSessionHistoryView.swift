@@ -186,8 +186,8 @@ private struct MobileSessionDetailView: View {
         let summary = document.summary ?? DeterministicSummaryEngine.makeSummary(for: document)
         return ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                summarySection("课程概览", items: summary.overview)
-                summarySection("关键概念", items: summary.keyConcepts)
+                summarySection("内容摘录", items: summary.overview)
+                summarySection("反复提到的概念", items: summary.keyConcepts)
                 summarySection("待办事项", items: summary.actionItems)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

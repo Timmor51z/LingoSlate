@@ -70,6 +70,10 @@ During a session select the picture-in-picture button, or press ⇧⌘M. The mai
 
 If you share your entire screen, others see the strip too; share a single window or tab instead.
 
+### Lecture or meeting
+
+Choose **会议** for meetings. Campus vocabulary and your school name are then not sent to Soniox, and captions show **说话人 1**, **说话人 2** when Soniox hears more than one speaker. The numbers can change after a network interruption.
+
 ### Caption a meeting with headphones on
 
 Before starting, change the audio source at the bottom of the window:
@@ -114,7 +118,10 @@ You can:
 
 - search saved sessions;
 - switch between summary and bilingual transcript;
-- play the recording;
+- play the recording in place, from any caption, at 0.75× to 2× speed;
+- see your markers and show only the captions you marked;
+- copy the transcript with instructions for a summary, ready to paste into Claude;
+- transcribe the recording again with Soniox, which uploads it and costs extra;
 - reveal the recording in Finder;
 - export a listening-practice package; and
 - delete the session and its linked recording.
@@ -135,6 +142,10 @@ Session files are stored locally under:
 ```
 
 Do not edit session JSON while LingoSlate is running.
+
+The built-in summary only lists excerpts, repeated terms, and likely tasks; it does not write a real summary.
+
+Transcribing again replaces the captions, including your corrections. The previous version stays in the session folder with the extension `.json.bak`.
 
 ## 6. iPhone Setup and Use
 
