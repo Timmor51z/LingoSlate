@@ -339,6 +339,205 @@ final class AppModelTests: XCTestCase {
     }
 
     @MainActor
+    func testSonioxFailureKeepsRecordingUntilTheUserStops() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LingoSlateSonioxFailure-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suiteName = "LingoSlateSonioxFailureDefaults-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let capture = FailingTestAudioCapture()
+        let recognition = FailingTestRecognitionEngine()
+        let model = AppModel(
+            profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+            settingsDefaults: defaults,
+            sessionDirectoryURL: directory,
+            sonioxRecognitionFactory: { _ in recognition },
+            audioCaptureFactory: { _ in capture }
+        )
+        let frame = AudioFrame(
+            samples: Array(repeating: 0.1, count: 16_000),
+            sampleRate: 16_000,
+            capturedAt: 0
+        )
+
+        model.processingMode = .soniox
+        model.startSession()
+        try await waitUntil { model.lifecycleState == .running }
+        await capture.emit(frame)
+        try await waitUntil { model.hasCaptionProblem }
+        XCTAssertEqual(model.lifecycleState, .running)
+        await capture.emit(frame)
+
+        await model.finishForTermination()
+
+        XCTAssertEqual(model.lifecycleState, .completed)
+        let documents = try await SessionStore(directoryURL: directory).list()
+        let document = try XCTUnwrap(documents.first)
+        XCTAssertEqual(document.failureMessage, "字幕中途停止：Forced recognition failure")
+        let audioURL = directory.appendingPathComponent(
+            try XCTUnwrap(document.audioFileName)
+        )
+        XCTAssertGreaterThan(try AVAudioFile(forReading: audioURL).length, 16_000)
+    }
+
+    @MainActor
+    func testRetranscriptionReplacesCaptionsOnlyWhenEnabled() async throws {
+        for isEnabled in [true, false] {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LingoSlateRetranscribe-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let suiteName = "LingoSlateRetranscribeDefaults-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            defaults.set(isEnabled, forKey: AppModel.retranscribesWithSonioxKey)
+            setenv("SONIOX_API_KEY", "test-key", 1)
+            defer { unsetenv("SONIOX_API_KEY") }
+            let capture = FailingTestAudioCapture()
+            let model = AppModel(
+                profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+                settingsDefaults: defaults,
+                sessionDirectoryURL: directory,
+                sonioxRecognitionFactory: { _ in CompletingTestRecognitionEngine() },
+                recordingTranscriberFactory: { _ in StubRecordingTranscriber() },
+                audioCaptureFactory: { _ in capture }
+            )
+
+            model.processingMode = .soniox
+            model.startSession()
+            try await waitUntil { model.lifecycleState == .running }
+            await capture.emit(
+                AudioFrame(
+                    samples: Array(repeating: 0.1, count: 16_000),
+                    sampleRate: 16_000,
+                    capturedAt: 0
+                )
+            )
+            model.stopSession()
+            try await waitUntil { model.lifecycleState == .completed }
+
+            let documents = try await SessionStore(directoryURL: directory).list()
+            let document = try XCTUnwrap(documents.first)
+            XCTAssertEqual(
+                document.segments.map(\.sourceText),
+                isEnabled ? ["From the recording."] : []
+            )
+        }
+    }
+
+    @MainActor
+    func testMeetingSourcesUseSystemAudio() async throws {
+        for (source, includesMicrophone) in [(AudioSource.systemAudio, false), (.mixed, true)] {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LingoSlateSystemAudio-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let suiteName = "LingoSlateSystemAudioDefaults-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            var requested: [Bool] = []
+            let model = AppModel(
+                profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+                settingsDefaults: defaults,
+                sessionDirectoryURL: directory,
+                recognitionEngineFactory: { _ in CompletingTestRecognitionEngine() },
+                audioCaptureFactory: { _ in
+                    XCTFail("Expected system audio")
+                    return FailingTestAudioCapture()
+                },
+                systemAudioCaptureFactory: { includesMicrophone, _ in
+                    requested.append(includesMicrophone)
+                    return FailingTestAudioCapture()
+                }
+            )
+
+            model.audioSource = source
+            XCTAssertTrue(model.canStart)
+            model.startSession()
+            try await waitUntil { model.lifecycleState == .running }
+            XCTAssertEqual(requested, [includesMicrophone])
+            model.stopSession()
+            try await waitUntil { model.lifecycleState == .completed }
+        }
+    }
+
+    @MainActor
+    func testSessionIsSavedBeforeTheFirstCaption() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LingoSlateFirstSave-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suiteName = "LingoSlateFirstSaveDefaults-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let model = AppModel(
+            profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+            settingsDefaults: defaults,
+            sessionDirectoryURL: directory,
+            recognitionEngineFactory: { _ in CompletingTestRecognitionEngine() },
+            audioCaptureFactory: { _ in FailingTestAudioCapture() }
+        )
+
+        model.startSession()
+        try await waitUntil { model.lifecycleState == .running }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        var saved: [SessionDocument] = []
+        while saved.isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            saved = try await SessionStore(directoryURL: directory).list()
+        }
+
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertNil(saved.first?.endedAt)
+        model.stopSession()
+        try await waitUntil { model.lifecycleState == .completed }
+    }
+
+    @MainActor
+    func testRecoveredRecordingWithoutASessionAppearsInHistory() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LingoSlateOrphan-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suiteName = "LingoSlateOrphanDefaults-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let sessionID = UUID()
+        try Data(count: 64_000).write(
+            to: directory.appendingPathComponent(
+                ".\(sessionID.uuidString)-\(UUID().uuidString)-16000.pcm"
+            )
+        )
+
+        let model = AppModel(
+            profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+            settingsDefaults: defaults,
+            sessionDirectoryURL: directory
+        )
+        try await waitUntil { model.statusMessage.contains("已恢复") }
+
+        let recovered = try await SessionStore(directoryURL: directory).load(id: sessionID)
+        XCTAssertEqual(recovered.audioFileName, "\(sessionID.uuidString).m4a")
+        XCTAssertNotNil(recovered.failureMessage)
+        XCTAssertNotNil(recovered.endedAt)
+    }
+
+    @MainActor
+    func testProcessingModeIsRemembered() throws {
+        let suiteName = "LingoSlateProcessingMode-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let makeModel = {
+            AppModel(
+                profileStore: UserProfileStore(defaults: defaults, legacyBundleIdentifiers: []),
+                settingsDefaults: defaults
+            )
+        }
+
+        makeModel().processingMode = .soniox
+
+        XCTAssertEqual(makeModel().processingMode, .soniox)
+    }
+
+    @MainActor
     private func waitUntil(
         timeout: Duration = .seconds(3),
         condition: @escaping @MainActor () -> Bool
@@ -381,6 +580,27 @@ private actor FailingTestRecognitionEngine: SpeechRecognitionEngine {
         guard !isFinished else { return }
         isFinished = true
         continuation.finish()
+    }
+}
+
+private struct StubRecordingTranscriber: RecordingTranscriptionEngine {
+    func transcribe(
+        fileURL: URL,
+        configuration: RecognitionConfiguration
+    ) async throws -> [BilingualRecognitionResult] {
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+        return [
+            BilingualRecognitionResult(
+                id: UUID(),
+                sourceText: "From the recording.",
+                translatedText: "来自录音。",
+                sourceLanguage: "en",
+                startTime: 0,
+                endTime: 1,
+                recognitionProvider: "test",
+                translationProvider: "test"
+            ),
+        ]
     }
 }
 

@@ -26,6 +26,10 @@ public enum AudioCaptureEvent: Sendable {
     case started(sampleRate: Double)
     case frame(AudioFrame)
     case inputLevel(Float)
+    /// Whether the Mac has played nothing yet, which is also how a denied permission looks.
+    case systemAudioMissing(Bool)
+    /// The microphone disappeared and recording continues with this one.
+    case inputDeviceChanged(name: String)
     case failed(message: String)
     case stopped
 }
@@ -52,12 +56,17 @@ public struct RecognitionConfiguration: Sendable {
     public var language: String
     public var approvedTerms: [GlossaryTerm]
     public var translationTargetLanguage: String?
+    /// Words the user has corrected before; providers with custom vocabulary listen for them.
+    public var recognitionHints: [String]
+    public var organizationName: String?
 
     public init(
         course: Course,
         language: String = "en",
         approvedTerms: [GlossaryTerm] = [],
-        translationTargetLanguage: String? = nil
+        translationTargetLanguage: String? = nil,
+        recognitionHints: [String] = [],
+        organizationName: String? = nil
     ) {
         self.course = course
         self.language = language
@@ -65,6 +74,8 @@ public struct RecognitionConfiguration: Sendable {
         self.translationTargetLanguage = translationTargetLanguage?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .nilIfBlank
+        self.recognitionHints = recognitionHints
+        self.organizationName = organizationName?.nilIfBlank
     }
 }
 
@@ -104,6 +115,8 @@ public struct BilingualRecognitionResult: Equatable, Sendable {
 
 public enum RecognitionEvent: Sendable {
     case started
+    /// The provider lost its connection and is retrying; audio capture should continue.
+    case interrupted(message: String)
     case provisional(
         id: UUID,
         text: String,
@@ -143,6 +156,14 @@ public protocol SpeechRecognitionEngine: Sendable {
     func start(configuration: RecognitionConfiguration) async throws
     func accept(_ frame: AudioFrame) async throws
     func finalize() async throws
+}
+
+/// Transcribes a finished recording in one go.
+public protocol RecordingTranscriptionEngine: Sendable {
+    func transcribe(
+        fileURL: URL,
+        configuration: RecognitionConfiguration
+    ) async throws -> [BilingualRecognitionResult]
 }
 
 public enum TranslationPhase: Equatable, Sendable {

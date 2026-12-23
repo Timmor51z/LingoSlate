@@ -64,6 +64,23 @@ The workspace shows:
 
 Turn off **Show Chinese** to practise listening with English-only subtitles. Translation continues in the background and remains available in the saved session.
 
+### Keep captions above a meeting
+
+During a session select the picture-in-picture button, or press ⇧⌘M. The main window moves to the Dock and a caption strip stays above other apps, including full-screen meetings. Drag it anywhere, resize it from its edges, and use its menu to change the text size or hide the English line.
+
+If you share your entire screen, others see the strip too; share a single window or tab instead.
+
+### Caption a meeting with headphones on
+
+Before starting, change the audio source at the bottom of the window:
+
+- **电脑声音** captions what the Mac plays, such as the other people in the meeting.
+- **电脑声音 + 麦克风** adds your own voice. Use it only with headphones; with speakers the microphone hears the meeting a second time.
+
+macOS asks for permission to record system audio the first time. If captions stay empty and the status bar says no computer audio was heard, allow LingoSlate under Privacy & Security in System Settings. Everything the Mac plays is captured, so mute music and notifications. The source returns to the microphone when the app restarts.
+
+Tell the other participants before you record or transcribe them.
+
 ### Add markers
 
 Use the marker buttons while listening:
@@ -84,6 +101,8 @@ Use the edit control beside a finalized English segment to correct an important 
 Select **Stop** once. LingoSlate first closes recording and live recognition, saves a recoverable checkpoint, and then performs optional local post-processing.
 
 High-accuracy mode can take longer because it may replay the saved audio and refine translations. Keep the app open until it reports completion, or use the available skip action when you need the live transcript immediately.
+
+In Soniox mode you can turn on **下课后重新转写录音** in profile settings. After each class LingoSlate uploads the recording to Soniox's recorded-audio model, replaces the live captions with the result, and deletes the upload. This costs extra, covers gaps from network outages, and is skipped for sessions whose captions you corrected by hand.
 
 Closing a MacBook for ten minutes during an active session triggers automatic session finalization. A shorter sleep keeps the session active when capture can resume safely.
 
@@ -142,7 +161,8 @@ Open **History** to review, play, share, or delete saved mobile sessions.
 
 ### Soniox mode
 
-- Live microphone audio is sent to Soniox.
+- Live microphone audio, your school name, and the course details you enter are sent to Soniox.
+- The saved recording is uploaded only if you turn on transcription after class.
 - Prepared course context and approved terminology may be sent with the stream.
 - The local app stores the recording, transcript, and summary.
 - Consult Soniox terms and privacy information before use.
@@ -171,7 +191,7 @@ Open **History** to review, play, share, or delete saved mobile sessions.
 
 ### Soniox stops after a network interruption
 
-LingoSlate retries recoverable WebSocket failures and preserves finalized text. If it cannot reconnect, end the session so the saved recording and existing transcript can be finalized, then start a new session after the network is stable.
+LingoSlate keeps recording and keeps retrying until the network returns or you select **Stop**. After reconnecting it also transcribes roughly the last minute of audio it could not send; captions for a longer outage are missing, but the recording is complete. If Soniox rejects the connection, for example because the account has no credit, captions stop and the status bar says so while the recording continues.
 
 ### Chinese text is missing
 
@@ -181,8 +201,10 @@ LingoSlate retries recoverable WebSocket failures and preserves finalized text. 
 
 ### A session was not ended manually
 
-Reopen LingoSlate and check History. Stable transcript data is checkpointed during class, and the app attempts to recover readable recordings. A Mac sleep lasting ten minutes also triggers automatic finalization.
+If the microphone disappears during a class, for example because a headset runs out of battery, LingoSlate continues with another one and says so in the status bar. Quitting during a class saves it first, which can take up to a minute. After a crash or power loss, reopen LingoSlate and check History: the recording is recovered up to the last moments, and captions up to about 15 seconds before the interruption. A Mac sleep lasting ten minutes also triggers automatic finalization.
 
 ### Disk usage is growing
+
+During a class the recording is stored uncompressed, about 350 MB per hour with a 48 kHz microphone. It is converted to a much smaller M4A when the class ends.
 
 Recordings use approximately 22 MB per hour, while optional models use several gigabytes. Export sessions you need, delete sessions from History, and remove model caches only when you are prepared to download them again.

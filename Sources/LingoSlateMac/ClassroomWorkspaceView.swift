@@ -10,21 +10,12 @@ struct ClassroomWorkspaceView: View {
         case lecturerName
     }
 
-    private struct TranscriptScrollKey: Equatable {
-        var finalCount: Int
-        var latestSourceLength: Int
-        var latestTranslationLength: Int
-        var provisionalID: UUID?
-        var provisionalLength: Int
-    }
-
     @Environment(\.openSettings) private var openSettings
     @AppStorage("lingoslate.show-live-translation.v1") private var showsLiveTranslation = true
     @StateObject private var model: AppModel
     @State private var completedSurface: CompletedSurface = .summary
     @State private var isShowingHistory = false
     @FocusState private var focusedField: FocusedField?
-    private let transcriptBottomID = "transcript-bottom"
 
     init(
         profileStore: UserProfileStore,
@@ -36,6 +27,10 @@ struct ClassroomWorkspaceView: View {
                 sonioxCredentialStore: sonioxCredentialStore
             )
         )
+    }
+
+    init(model: AppModel) {
+        _model = StateObject(wrappedValue: model)
     }
 
     var body: some View {
@@ -68,20 +63,6 @@ struct ClassroomWorkspaceView: View {
                 focusedField = nil
             }
         }
-        .onReceive(
-            NSWorkspace.shared.notificationCenter.publisher(
-                for: NSWorkspace.willSleepNotification
-            )
-        ) { _ in
-            model.handleSystemWillSleep()
-        }
-        .onReceive(
-            NSWorkspace.shared.notificationCenter.publisher(
-                for: NSWorkspace.didWakeNotification
-            )
-        ) { _ in
-            model.handleSystemDidWake()
-        }
         .sheet(isPresented: $isShowingHistory) {
             SessionHistoryView(directoryURL: model.storedSessionDirectoryURL)
         }
@@ -96,6 +77,15 @@ struct ClassroomWorkspaceView: View {
                 .textFieldStyle(.plain)
                 .focused($focusedField, equals: .courseTerms)
                 .disabled(model.isActive || model.isWarmingUp)
+
+            Divider()
+                .frame(height: 20)
+
+            TextField("本节主题（可选）", text: $model.courseTopic)
+                .textFieldStyle(.plain)
+                .frame(width: 130)
+                .disabled(model.isActive || model.isWarmingUp)
+                .help("帮助 Soniox 识别专业词汇，例如 IAM and access control")
 
             Divider()
                 .frame(height: 20)
@@ -189,6 +179,12 @@ struct ClassroomWorkspaceView: View {
 
     private var sessionActions: some View {
         HStack(spacing: 8) {
+            Button(action: { model.showsFloatingCaptions = true }) {
+                Image(systemName: "pip.enter")
+            }
+            .help("悬浮字幕：收起主窗口，把字幕条置顶（⇧⌘M）")
+            .disabled(!model.isActive)
+
             Button(action: { isShowingHistory = true }) {
                 Image(systemName: "clock.arrow.circlepath")
             }
@@ -251,7 +247,10 @@ struct ClassroomWorkspaceView: View {
             Label(model.statusMessage, systemImage: statusIcon)
                 .foregroundStyle(statusColor)
 
-            Label(audioSourceLabel, systemImage: "mic.fill")
+            Label(
+                audioSourceLabel,
+                systemImage: model.audioSource == .microphone ? "mic.fill" : "headphones"
+            )
                 .foregroundStyle(.secondary)
 
             if model.processingMode == .soniox {
@@ -265,11 +264,8 @@ struct ClassroomWorkspaceView: View {
                 )
             }
 
-            if model.isActive, model.audioSource == .microphone {
-                ProgressView(value: Double(model.inputLevel))
-                    .progressViewStyle(.linear)
-                    .frame(width: 72)
-                    .accessibilityLabel("麦克风输入电平")
+            if model.isActive {
+                InputLevelView(meter: model.inputLevelMeter)
 
                 if let sampleRate = model.captureSampleRate {
                     Text("\(Int(sampleRate / 1_000)) kHz")
@@ -277,7 +273,14 @@ struct ClassroomWorkspaceView: View {
                         .foregroundStyle(.tertiary)
                 }
 
-                if model.isInputLevelLow {
+                if model.isSystemAudioMissing {
+                    Label("还没听到电脑声音", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .help(
+                            "会议开始播放声音后会自动消失。如果一直显示，请在“系统设置 › 隐私与安全性”"
+                                + "的系统录音权限中允许 LingoSlate"
+                        )
+                } else if model.isInputLevelLow, model.audioSource != .systemAudio {
                     Label("收音偏弱", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .help("连续收音偏弱，建议将 Mac 或 iPhone 麦克风靠近讲者")
@@ -315,7 +318,15 @@ struct ClassroomWorkspaceView: View {
 
     @ViewBuilder
     private var transcriptSurface: some View {
-        if model.lifecycleState == .completed {
+        if model.showsFloatingCaptions {
+            // Drawing the same captions twice would only cost power.
+            ContentUnavailableView {
+                Label("字幕正在悬浮窗中显示", systemImage: "pip")
+            } actions: {
+                Button("回到主窗口") { model.showsFloatingCaptions = false }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if model.lifecycleState == .completed {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Picker("课后内容", selection: $completedSurface) {
@@ -350,62 +361,22 @@ struct ClassroomWorkspaceView: View {
                 case .summary:
                     SessionSummaryView(summary: model.summary)
                 case .transcript:
-                    transcriptScrollView
+                    TranscriptListView(
+                        transcript: model.transcript,
+                        model: model,
+                        followsLatest: model.isActive,
+                        showsTranslation: showsLiveTranslation
+                    )
                 }
             }
         } else {
-            transcriptScrollView
+            TranscriptListView(
+                transcript: model.transcript,
+                model: model,
+                followsLatest: model.isActive,
+                showsTranslation: showsLiveTranslation
+            )
         }
-    }
-
-    private var transcriptScrollView: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if model.snapshot.finalSegments.isEmpty,
-                       model.snapshot.provisionalSegment == nil {
-                        ContentUnavailableView(
-                            "等待课堂字幕",
-                            systemImage: "captions.bubble",
-                            description: Text("可直接开始，课程名称用于增强术语识别")
-                        )
-                        .frame(maxWidth: .infinity, minHeight: 360)
-                    }
-
-                    ForEach(model.snapshot.finalSegments) { segment in
-                        SubtitleRow(
-                            segment: segment,
-                            isCurrent: segment.id == model.snapshot.finalSegments.last?.id,
-                            showsTranslation: showsLiveTranslation,
-                            onCorrection: { model.correctSegment(id: segment.id, sourceText: $0) }
-                        )
-                        .id(segment.id)
-                    }
-
-                    if let provisional = model.snapshot.provisionalSegment {
-                        ProvisionalSubtitleRow(
-                            segment: provisional,
-                            showsTranslation: showsLiveTranslation
-                        )
-                            .id("provisional")
-                    }
-
-                    Color.clear
-                        .frame(height: 1)
-                        .id(transcriptBottomID)
-                }
-                .padding(.horizontal, 32)
-                .padding(.vertical, 20)
-            }
-            .onChange(of: transcriptScrollKey) {
-                guard model.isActive else { return }
-                Task { @MainActor in
-                    await Task.yield()
-                    proxy.scrollTo(transcriptBottomID, anchor: .bottom)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var markerBar: some View {
@@ -438,18 +409,16 @@ struct ClassroomWorkspaceView: View {
 
             Picker("音频", selection: $model.audioSource) {
                 Label("麦克风", systemImage: "mic").tag(AudioSource.microphone)
-                Label("系统音频", systemImage: "speaker.wave.2")
-                    .tag(AudioSource.systemAudio)
-                    .disabled(true)
-                Label("混合", systemImage: "waveform")
+                Label("电脑声音", systemImage: "headphones").tag(AudioSource.systemAudio)
+                Label("电脑声音 + 麦克风", systemImage: "headphones")
                     .tag(AudioSource.mixed)
-                    .disabled(true)
             }
             .labelsHidden()
-            .frame(width: 150)
+            .frame(width: 170)
+            .help("戴耳机开网络会议时选“电脑声音”；自己说的话也要字幕时再加麦克风")
             .disabled(model.isActive)
 
-            if model.audioSource == .microphone {
+            if model.audioSource != .systemAudio {
                 Picker("麦克风", selection: $model.selectedInputDeviceUID) {
                     Text("系统默认麦克风").tag(nil as String?)
                     ForEach(model.availableInputDevices) { device in
@@ -484,20 +453,6 @@ struct ClassroomWorkspaceView: View {
         .background(Color(nsColor: .controlBackgroundColor))
     }
 
-    private var transcriptScrollKey: TranscriptScrollKey {
-        let latest = model.snapshot.finalSegments.last
-        let provisional = model.snapshot.provisionalSegment
-        return TranscriptScrollKey(
-            finalCount: model.snapshot.finalSegments.count,
-            latestSourceLength: latest?.sourceText.count ?? 0,
-            latestTranslationLength: showsLiveTranslation
-                ? latest?.translatedText?.count ?? 0
-                : 0,
-            provisionalID: provisional?.id,
-            provisionalLength: provisional?.sourceText.count ?? 0
-        )
-    }
-
     private var statusIcon: String {
         if model.isWarmingUp {
             return "bolt.horizontal.circle"
@@ -519,7 +474,7 @@ struct ClassroomWorkspaceView: View {
     private var statusColor: Color {
         switch model.lifecycleState {
         case .running:
-            return .green
+            return model.hasCaptionProblem ? .orange : .green
         case .failed:
             return .red
         case .completed:
@@ -536,9 +491,9 @@ struct ClassroomWorkspaceView: View {
                 $0.uid == model.selectedInputDeviceUID
             }?.name ?? "麦克风"
         case .systemAudio:
-            return "系统音频"
+            return "电脑声音"
         case .mixed:
-            return "混合音频"
+            return "电脑声音 + 麦克风"
         }
     }
 
@@ -561,7 +516,7 @@ struct ClassroomWorkspaceView: View {
             reuse = "等待开课验证"
         }
         return "转写：\(asr)\n快速翻译：\(quickTranslation)\n高质量精译：\(enhancedTranslation)\n"
-            + "生成术语：\(diagnostics.generatedTermCount) 个\n预热引擎：\(reuse)\n\n"
+            + "预热引擎：\(reuse)\n\n"
             + diagnostics.terms.joined(separator: ", ")
     }
 }
@@ -662,6 +617,17 @@ private struct AppleTranslationSessionHost: View {
     }
 }
 
+private struct InputLevelView: View {
+    @ObservedObject var meter: InputLevelMeter
+
+    var body: some View {
+        ProgressView(value: Double(meter.level))
+            .progressViewStyle(.linear)
+            .frame(width: 72)
+            .accessibilityLabel("麦克风输入电平")
+    }
+}
+
 private struct TranslationStatusLabel: View {
     @ObservedObject var engine: AppleTranslationEngine
     let isEnhanced: Bool
@@ -693,11 +659,92 @@ private struct TranslationStatusLabel: View {
     }
 }
 
+private struct TranscriptListView: View {
+    private struct ScrollKey: Equatable {
+        var finalCount: Int
+        var latestSourceLength: Int
+        var latestTranslationLength: Int
+        var provisionalID: UUID?
+        var provisionalLength: Int
+    }
+
+    @ObservedObject var transcript: LiveTranscript
+    let model: AppModel
+    let followsLatest: Bool
+    let showsTranslation: Bool
+    private let bottomID = "transcript-bottom"
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if transcript.snapshot.finalSegments.isEmpty,
+                       transcript.snapshot.provisionalSegment == nil {
+                        ContentUnavailableView(
+                            "等待课堂字幕",
+                            systemImage: "captions.bubble",
+                            description: Text("可直接开始，课程名称用于增强术语识别")
+                        )
+                        .frame(maxWidth: .infinity, minHeight: 360)
+                    }
+
+                    ForEach(transcript.snapshot.finalSegments) { segment in
+                        SubtitleRow(
+                            segment: segment,
+                            isCurrent: segment.id == transcript.snapshot.finalSegments.last?.id,
+                            showsTranslation: showsTranslation,
+                            model: model
+                        )
+                        .id(segment.id)
+                    }
+
+                    if let provisional = transcript.snapshot.provisionalSegment {
+                        ProvisionalSubtitleRow(
+                            segment: provisional,
+                            showsTranslation: showsTranslation
+                        )
+                            .id("provisional")
+                    }
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id(bottomID)
+                }
+                .padding(.horizontal, 32)
+                .padding(.vertical, 20)
+            }
+            .onChange(of: scrollKey) {
+                guard followsLatest else { return }
+                Task { @MainActor in
+                    await Task.yield()
+                    proxy.scrollTo(bottomID, anchor: .bottom)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var scrollKey: ScrollKey {
+        let latest = transcript.snapshot.finalSegments.last
+        let provisional = transcript.snapshot.provisionalSegment
+        return ScrollKey(
+            finalCount: transcript.snapshot.finalSegments.count,
+            latestSourceLength: latest?.sourceText.count ?? 0,
+            latestTranslationLength: showsTranslation
+                ? latest?.translatedText?.count ?? 0
+                : 0,
+            provisionalID: provisional?.id,
+            provisionalLength: provisional?.sourceText.count ?? 0
+        )
+    }
+}
+
 private struct SubtitleRow: View {
     let segment: TranscriptSegment
     let isCurrent: Bool
     let showsTranslation: Bool
-    let onCorrection: (String) -> Void
+    // A plain reference, not a closure, so SwiftUI can skip rows whose values are unchanged.
+    let model: AppModel
     @State private var isEditing = false
     @State private var editedSourceText = ""
 
@@ -774,7 +821,7 @@ private struct SubtitleRow: View {
     private func saveCorrection() {
         let corrected = editedSourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !corrected.isEmpty else { return }
-        onCorrection(corrected)
+        model.correctSegment(id: segment.id, sourceText: corrected)
         isEditing = false
     }
 }

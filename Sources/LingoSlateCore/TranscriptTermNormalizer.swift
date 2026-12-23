@@ -3,7 +3,7 @@ import Foundation
 public struct TranscriptTermNormalizer: Sendable {
     private struct ContextualAlias: Sendable {
         var canonical: String
-        var alias: String
+        var expression: NSRegularExpression
         var requiredCues: Set<String>
     }
 
@@ -35,6 +35,7 @@ public struct TranscriptTermNormalizer: Sendable {
 
     private let terms: [PreferredTerm]
     private let contextualAliases: [ContextualAlias]
+    private let allowsFuzzyMatching: Bool
 
     public init(course: Course) {
         self.init(
@@ -43,7 +44,13 @@ public struct TranscriptTermNormalizer: Sendable {
         )
     }
 
-    public init(course: Course, approvedTerms: [GlossaryTerm]) {
+    /// Pass `allowsFuzzyMatching: false` when the recognizer already received the terms:
+    /// guessing again would change the source text but not its finished translation.
+    public init(
+        course: Course,
+        approvedTerms: [GlossaryTerm],
+        allowsFuzzyMatching: Bool = true
+    ) {
         let preferred = (course.recognitionTerms ?? []).flatMap { term in
             [(canonical: term, match: term, minimumSimilarity: 0.84)]
                 + Self.exactCourseAliases(for: term).map {
@@ -65,7 +72,8 @@ public struct TranscriptTermNormalizer: Sendable {
                 course: course,
                 enabledTerms: (course.recognitionTerms ?? [])
                     + approvedTerms.filter(\.isApproved).map(\.source)
-            )
+            ),
+            allowsFuzzyMatching: allowsFuzzyMatching
         )
     }
 
@@ -83,7 +91,8 @@ public struct TranscriptTermNormalizer: Sendable {
 
     private init(
         weightedTerms: [(canonical: String, match: String, minimumSimilarity: Double)],
-        contextualAliases: [ContextualAlias] = []
+        contextualAliases: [ContextualAlias] = [],
+        allowsFuzzyMatching: Bool = true
     ) {
         var seen: Set<String> = []
         var prepared: [PreferredTerm] = []
@@ -112,18 +121,25 @@ public struct TranscriptTermNormalizer: Sendable {
             lhs.normalized.count > rhs.normalized.count
         }
         self.contextualAliases = contextualAliases
+        self.allowsFuzzyMatching = allowsFuzzyMatching
     }
 
     public func normalize(_ text: String) -> String {
         var result = Self.repairCurrencySymbols(in: text)
+        // Tokenizing is the expensive part, so only repeat it after a replacement.
+        var tokens = Self.words(in: result)
         for term in terms {
-            result = replacingMatches(for: term, in: result)
+            guard let replaced = replacingMatches(for: term, in: result, tokens: tokens) else {
+                continue
+            }
+            result = replaced
+            tokens = Self.words(in: result)
         }
         for alias in contextualAliases where Self.hasContext(result, cues: alias.requiredCues) {
-            result = Self.replacingWholePhrase(
-                alias.alias,
-                with: alias.canonical,
-                in: result
+            result = alias.expression.stringByReplacingMatches(
+                in: result,
+                range: NSRange(result.startIndex..<result.endIndex, in: result),
+                withTemplate: NSRegularExpression.escapedTemplate(for: alias.canonical)
             )
         }
         return result
@@ -163,10 +179,10 @@ public struct TranscriptTermNormalizer: Sendable {
 
     private func replacingMatches(
         for term: PreferredTerm,
-        in text: String
-    ) -> String {
-        let tokens = Self.words(in: text)
-        guard !tokens.isEmpty else { return text }
+        in text: String,
+        tokens: [WordToken]
+    ) -> String? {
+        guard !tokens.isEmpty else { return nil }
 
         var replacements: [(range: NSRange, text: String)] = []
         var tokenIndex = 0
@@ -188,9 +204,19 @@ public struct TranscriptTermNormalizer: Sendable {
 
                 let similarity: Double
                 if normalizedCandidate == term.normalized {
+                    // Joining separate words into a short acronym is only safe when the
+                    // recognizer spelled it out ("E C 2"); otherwise "I am" becomes "IAM".
+                    guard wordCount <= term.expectedWordCount
+                            || term.allowsFuzzyMatching
+                            || Self.isSpelledOut(candidateTokens) else { continue }
                     similarity = 1
                 } else {
-                    guard term.allowsFuzzyMatching else { continue }
+                    guard allowsFuzzyMatching,
+                          term.allowsFuzzyMatching,
+                          !Self.differsOnlyByPlural(
+                              normalizedCandidate,
+                              term.normalized
+                          ) else { continue }
                     similarity = Self.similarity(
                         normalizedCandidate,
                         term.normalized
@@ -217,7 +243,7 @@ public struct TranscriptTermNormalizer: Sendable {
             }
         }
 
-        guard !replacements.isEmpty else { return text }
+        guard !replacements.isEmpty else { return nil }
         let mutableText = NSMutableString(string: text)
         for replacement in replacements.reversed() {
             mutableText.replaceCharacters(in: replacement.range, with: replacement.text)
@@ -293,10 +319,11 @@ public struct TranscriptTermNormalizer: Sendable {
         return aliases.flatMap { pair -> [ContextualAlias] in
             let (canonical, variants, requiredCues) = pair
             guard enabled.contains(normalizedTerm(canonical)) else { return [] }
-            return variants.map {
-                ContextualAlias(
+            return variants.compactMap { variant -> ContextualAlias? in
+                guard let expression = wholePhraseExpression(variant) else { return nil }
+                return ContextualAlias(
                     canonical: canonical,
-                    alias: $0,
+                    expression: expression,
                     requiredCues: requiredCues
                 )
             }
@@ -308,24 +335,26 @@ public struct TranscriptTermNormalizer: Sendable {
         return !normalizedWords.isDisjoint(with: cues)
     }
 
-    private static func replacingWholePhrase(
-        _ phrase: String,
-        with replacement: String,
-        in text: String
-    ) -> String {
+    static func wholePhraseExpression(_ phrase: String) -> NSRegularExpression? {
+        let words = phrase.split(whereSeparator: \.isWhitespace).map {
+            NSRegularExpression.escapedPattern(for: String($0))
+        }
+        guard !words.isEmpty else { return nil }
         let pattern = "(?<![\\p{L}\\p{N}])"
-            + NSRegularExpression.escapedPattern(for: phrase)
+            + words.joined(separator: "\\s+")
             + "(?![\\p{L}\\p{N}])"
-        guard let expression = try? NSRegularExpression(
-            pattern: pattern,
-            options: [.caseInsensitive]
-        ) else { return text }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return expression.stringByReplacingMatches(
-            in: text,
-            range: range,
-            withTemplate: replacement
-        )
+        return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }
+
+    private static func isSpelledOut(_ tokens: ArraySlice<WordToken>) -> Bool {
+        tokens.allSatisfy { token in
+            token.text.allSatisfy { $0.isUppercase || $0.isNumber }
+        }
+    }
+
+    private static func differsOnlyByPlural(_ lhs: String, _ rhs: String) -> Bool {
+        let (shorter, longer) = lhs.count < rhs.count ? (lhs, rhs) : (rhs, lhs)
+        return longer == shorter + "s" || longer == shorter + "es"
     }
 
     private static func similarity(_ lhs: String, _ rhs: String) -> Double {

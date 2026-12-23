@@ -30,6 +30,8 @@
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>LingoSlate 收取电脑播放的声音，为网络会议生成实时字幕并保存录音。</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>LingoSlate 使用麦克风在本机生成课堂实时字幕并保存录音，音频默认不会上传。</string>
 </dict>

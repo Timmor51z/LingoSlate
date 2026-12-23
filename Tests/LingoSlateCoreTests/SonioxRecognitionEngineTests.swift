@@ -5,7 +5,6 @@ import XCTest
 final class SonioxRecognitionEngineTests: XCTestCase {
     func testStartRequestIncludesCourseContextWithoutTranslation() throws {
         let data = try SonioxStartRequestBuilder.make(
-            apiKey: "secret",
             configuration: RecognitionConfiguration(
                 course: Course(
                     name: "Mobile Computing",
@@ -30,17 +29,17 @@ final class SonioxRecognitionEngineTests: XCTestCase {
         let context = try XCTUnwrap(object["context"] as? [String: Any])
         let terms = try XCTUnwrap(context["terms"] as? [String])
 
-        XCTAssertEqual(object["model"] as? String, "stt-rt-v5")
+        XCTAssertEqual(object["model"] as? String, "stt-rt-v6")
         XCTAssertEqual(object["language_hints"] as? [String], ["en", "zh"])
         XCTAssertEqual(object["language_hints_strict"] as? Bool, true)
         XCTAssertNil(object["translation"])
+        XCTAssertNil(object["api_key"])
         XCTAssertTrue(terms.contains("Kotlin"))
         XCTAssertTrue(terms.contains("LLMs"))
     }
 
     func testStartRequestEnablesOneWayTranslationAndApprovedTerms() throws {
         let data = try SonioxStartRequestBuilder.make(
-            apiKey: "secret",
             configuration: RecognitionConfiguration(
                 course: Course(name: "Cloud Computing"),
                 approvedTerms: [
@@ -66,9 +65,8 @@ final class SonioxRecognitionEngineTests: XCTestCase {
 
         XCTAssertEqual(translation["type"], "one_way")
         XCTAssertEqual(translation["target_language"], "zh")
-        XCTAssertEqual(object["endpoint_latency_adjustment_level"] as? Int, 1)
-        XCTAssertEqual(object["endpoint_sensitivity"] as? Double, 0)
-        XCTAssertEqual(object["max_endpoint_delay_ms"] as? Int, 1_000)
+        XCTAssertEqual(object["enable_endpoint_detection"] as? Bool, true)
+        XCTAssertNil(object["max_endpoint_delay_ms"])
         XCTAssertTrue(
             translationTerms.contains([
                 "source": "IaaS",
@@ -83,9 +81,41 @@ final class SonioxRecognitionEngineTests: XCTestCase {
         )
     }
 
+    func testStartRequestSendsTopicSchoolAndCorrectedTerms() throws {
+        let data = try SonioxStartRequestBuilder.make(
+            configuration: RecognitionConfiguration(
+                course: Course(name: "Cloud", roughDescription: "Shared responsibility"),
+                recognitionHints: ["FedRAMP"],
+                organizationName: "University of Waikato"
+            )
+        )
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: data) as? [String: Any]
+        )
+        let context = try XCTUnwrap(object["context"] as? [String: Any])
+        let general = try XCTUnwrap(context["general"] as? [[String: String]])
+
+        XCTAssertTrue(general.contains(["key": "topic", "value": "Shared responsibility"]))
+        XCTAssertTrue(
+            general.contains(["key": "organization", "value": "University of Waikato"])
+        )
+        XCTAssertEqual(context["terms"] as? [String], ["FedRAMP"])
+    }
+
+    func testOnlyRejectionsThatRetryingCannotFixArePermanent() {
+        XCTAssertNotNil(SonioxReconnectPolicy.permanentRejection(status: 401))
+        XCTAssertNotNil(SonioxReconnectPolicy.permanentRejection(status: 402))
+        XCTAssertNil(SonioxReconnectPolicy.permanentRejection(status: 429))
+        XCTAssertNil(SonioxReconnectPolicy.permanentRejection(status: 503))
+        XCTAssertTrue(
+            SonioxReconnectPolicy.shouldReconnect(
+                errorType: "max_concurrent_connections_reached"
+            )
+        )
+    }
+
     func testStartRequestExcludesAmbiguousCloudTrailRecognitionHint() throws {
         let data = try SonioxStartRequestBuilder.make(
-            apiKey: "secret",
             configuration: RecognitionConfiguration(
                 course: Course(
                     name: "Secure Cloud Application Engineering",
@@ -121,7 +151,7 @@ final class SonioxRecognitionEngineTests: XCTestCase {
         XCTAssertEqual(text, "We use Kotlin")
         XCTAssertEqual(start, 0.1, accuracy: 0.001)
         XCTAssertEqual(end, 0.7, accuracy: 0.001)
-        XCTAssertEqual(provider, "soniox-stt-rt-v5")
+        XCTAssertEqual(provider, "soniox-stt-rt-v6")
 
         let finalized = assembler.consume(
             SonioxResponse(
@@ -140,7 +170,7 @@ final class SonioxRecognitionEngineTests: XCTestCase {
         XCTAssertEqual(finalID, id)
         XCTAssertEqual(finalText, "We use Kotlin")
         XCTAssertEqual(speaker, "1")
-        XCTAssertEqual(finalProvider, "soniox-stt-rt-v5")
+        XCTAssertEqual(finalProvider, "soniox-stt-rt-v6")
     }
 
     func testAssemblerPreservesChineseForPipelineExclusion() {
@@ -204,7 +234,7 @@ final class SonioxRecognitionEngineTests: XCTestCase {
         XCTAssertEqual(result.speaker, "1")
         XCTAssertEqual(result.startTime, 0.1, accuracy: 0.001)
         XCTAssertEqual(result.endTime, 1.2, accuracy: 0.001)
-        XCTAssertEqual(result.translationProvider, "soniox-translation-stt-rt-v5")
+        XCTAssertEqual(result.translationProvider, "soniox-translation-stt-rt-v6")
     }
 
     func testAssemblerSoftCommitsLongStableBilingualSentenceWithoutEndpoint() {
@@ -312,9 +342,81 @@ final class SonioxRecognitionEngineTests: XCTestCase {
             )
         )
         XCTAssertEqual(
-            (1...4).map(SonioxReconnectPolicy.delayMilliseconds(forAttempt:)),
-            [1_000, 2_000, 4_000, 4_000]
+            [1, 2, 3, 4, 5, 60].map(SonioxReconnectPolicy.delayMilliseconds(forAttempt:)),
+            [1_000, 2_000, 4_000, 8_000, 15_000, 15_000]
         )
+    }
+
+    func testAudioHistoryKeepsOnlyUnconfirmedAudio() {
+        var history = SonioxAudioHistory(capacity: 6)
+        history.append(SonioxAudioChunk(start: 0, samples: [0, 1, 2, 3]))
+        history.append(SonioxAudioChunk(start: 4, samples: [4, 5]))
+        history.discard(before: 2)
+
+        XCTAssertEqual(history.drain(), [
+            SonioxAudioChunk(start: 2, samples: [2, 3]),
+            SonioxAudioChunk(start: 4, samples: [4, 5]),
+        ])
+        XCTAssertTrue(history.drain().isEmpty)
+    }
+
+    func testAudioHistoryDropsOldestAudioBeyondCapacity() {
+        var history = SonioxAudioHistory(capacity: 4)
+        history.append(SonioxAudioChunk(start: 0, samples: [0, 1]))
+        history.append(SonioxAudioChunk(start: 2, samples: [2, 3]))
+        history.append(SonioxAudioChunk(start: 4, samples: [4, 5]))
+
+        XCTAssertEqual(history.drain().map(\.start), [2, 4])
+    }
+
+    func testCatchUpPolicyDelaysOnlyLongBursts() {
+        XCTAssertEqual(
+            SonioxCatchUpPolicy.delaySeconds(sentSeconds: 60, elapsedSeconds: 60),
+            0
+        )
+        XCTAssertEqual(
+            SonioxCatchUpPolicy.delaySeconds(sentSeconds: 5, elapsedSeconds: 0),
+            0
+        )
+        XCTAssertEqual(
+            SonioxCatchUpPolicy.delaySeconds(sentSeconds: 25, elapsedSeconds: 1),
+            4,
+            accuracy: 0.001
+        )
+    }
+
+    func testSoftCommitWaitsForTheTranslationOfEverySentence() {
+        var assembler = SonioxUtteranceAssembler(expectsTranslation: true)
+        let first = assembler.consume(
+            SonioxResponse(
+                tokens: [
+                    token("Version 3.5 is out.", start: 0, end: 6_000, isFinal: true),
+                    token(" Please upgrade.", start: 6_000, end: 13_000, isFinal: true),
+                    token(
+                        "3.5 版已发布。",
+                        isFinal: true,
+                        translationStatus: "translation"
+                    ),
+                ]
+            )
+        )
+        XCTAssertFalse(first.contains { event in
+            if case .bilingualFinal = event { return true }
+            return false
+        })
+
+        let second = assembler.consume(
+            SonioxResponse(
+                tokens: [
+                    token("请升级。", isFinal: true, translationStatus: "translation"),
+                ]
+            )
+        )
+        guard case let .bilingualFinal(result) = second.first else {
+            return XCTFail("Expected a soft commit once the translation caught up")
+        }
+        XCTAssertEqual(result.sourceText, "Version 3.5 is out. Please upgrade.")
+        XCTAssertEqual(result.translatedText, "3.5 版已发布。请升级。")
     }
 
     func testAssemblerKeepsTimelineContinuousAfterReconnect() throws {

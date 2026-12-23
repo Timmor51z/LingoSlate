@@ -201,19 +201,19 @@ final class LingoSlateCoreTests: XCTestCase {
 
     func testMicrophoneRouteChangePolicyIgnoresStartupConfigurationNotification() {
         XCTAssertFalse(
-            MicrophoneRouteChangePolicy.shouldFailCapture(
+            MicrophoneRouteChangePolicy.hasChangedDevice(
                 expectedDeviceID: 42,
                 currentDeviceID: 42
             )
         )
         XCTAssertFalse(
-            MicrophoneRouteChangePolicy.shouldFailCapture(
+            MicrophoneRouteChangePolicy.hasChangedDevice(
                 expectedDeviceID: 42,
                 currentDeviceID: nil
             )
         )
         XCTAssertTrue(
-            MicrophoneRouteChangePolicy.shouldFailCapture(
+            MicrophoneRouteChangePolicy.hasChangedDevice(
                 expectedDeviceID: 42,
                 currentDeviceID: 84
             )
