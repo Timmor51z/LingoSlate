@@ -1,6 +1,6 @@
 # LingoSlate Deployment Guide
 
-This guide covers source builds for macOS and iPhone, optional Soniox configuration, and deployment of the self-hosted Soniox credential broker.
+To install a finished build on a Mac, follow the [User Guide](USER_GUIDE.md) instead. This guide covers source builds for macOS and iPhone, optional Soniox configuration, and deployment of the self-hosted Soniox credential broker.
 
 ## 1. Choose a Deployment Path
 
@@ -84,6 +84,8 @@ Pushing a tag such as `v0.2.0-beta.2` builds the app for Apple Silicon and Intel
 ```bash
 curl -fsSL https://github.com/Timmor51z/LingoSlate/releases/download/<tag>/install.sh | zsh
 ```
+
+See [Maintaining LingoSlate](MAINTAINING.md) for merging, tagging, and the checks before a release.
 
 ### Model cache locations
 
@@ -228,6 +230,7 @@ npm test
 
 Then verify manually:
 
+- the [checks on a real Mac](MAINTAINING.md#4-check-on-a-real-mac) pass on Apple Silicon and Intel;
 - microphone permission is requested and audio level moves;
 - a short session produces English and Chinese text;
 - ending a session creates a JSON document and M4A recording;
@@ -244,9 +247,9 @@ Then verify manually:
 
 Point `xcode-select` or `DEVELOPER_DIR` at a complete Xcode installation, not `/Library/Developer/CommandLineTools`.
 
-### MLX cannot find its Metal library
+### High accuracy is greyed out
 
-Install the Metal Toolchain and rerun `./scripts/build-macos-app.sh`.
+On Apple Silicon the build has no Metal library. Install the Metal Toolchain and rerun `./scripts/build-macos-app.sh`. Intel Macs do not support this mode.
 
 ### First local start takes several minutes
 

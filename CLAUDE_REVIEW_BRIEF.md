@@ -1,5 +1,7 @@
 # LingoSlate Product and Code Review Brief
 
+> **Historical document.** Written in July 2026 and kept for reference. Soniox, computer audio, the iPhone app, and exports now exist, Apple Foundation Models were removed, and many findings are fixed. See [MVP_STATUS.md](MVP_STATUS.md) for the current state.
+
 This document is the handoff for a full-project review. Please review the repository as it exists,
 not only the intended architecture in `PRODUCT_DESIGN.md`. Findings should come first and should
 cite concrete files and lines.

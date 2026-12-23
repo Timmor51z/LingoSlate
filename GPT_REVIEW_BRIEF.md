@@ -1,5 +1,7 @@
 # LingoSlate Review Handoff for GPT
 
+> **Historical document.** Written in July 2026 and kept for reference. Soniox, computer audio, the iPhone app, and exports now exist, Apple Foundation Models were removed, and many findings are fixed. See [MVP_STATUS.md](MVP_STATUS.md) for the current state.
+
 This file is a self-contained work order. It packages the results of a full-project code review
 (performed by Claude on 2026-07-20, branch `codex/translation-quality`, commit `e7fd2d2`, clean
 working tree) so that GPT can act on it without any other conversation context.
