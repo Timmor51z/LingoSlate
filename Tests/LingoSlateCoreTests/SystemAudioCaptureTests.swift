@@ -1,3 +1,4 @@
+import AVFoundation
 import LingoSlateCore
 import XCTest
 @testable import LingoSlateAudio
@@ -27,6 +28,28 @@ final class SystemAudioCaptureTests: XCTestCase {
 
         timeline.append(seconds: 5.5)
         XCTAssertEqual(timeline.missingSeconds(at: 115), 0)
+    }
+
+    func testStalledMicrophoneIsDetected() throws {
+        let format = try XCTUnwrap(
+            AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: 48_000,
+                channels: 1,
+                interleaved: false
+            )
+        )
+        let state = try TapState(
+            inputFormat: format,
+            recordingSampleRate: nil,
+            continuation: AsyncStream<AudioCaptureEvent>.makeStream().continuation,
+            recordingContinuation: AsyncStream<AudioFrame>.makeStream().continuation,
+            counters: (0, 0, 0)
+        )
+        let now = ProcessInfo.processInfo.systemUptime
+
+        XCTAssertLessThan(state.secondsSinceLastBuffer(at: now), 1)
+        XCTAssertGreaterThan(state.secondsSinceLastBuffer(at: now + 10), 9)
     }
 
     /// Needs an output device, and shows a permission prompt on a normal Mac.

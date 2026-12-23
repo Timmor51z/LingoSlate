@@ -201,7 +201,7 @@ LingoSlate keeps recording and keeps retrying until the network returns or you s
 
 ### A session was not ended manually
 
-Quitting during a class saves it first, which can take up to a minute. After a crash or power loss, reopen LingoSlate and check History: the recording is recovered up to the last moments, and captions up to about 15 seconds before the interruption. A Mac sleep lasting ten minutes also triggers automatic finalization.
+If the microphone disappears during a class, for example because a headset runs out of battery, LingoSlate continues with another one and says so in the status bar. Quitting during a class saves it first, which can take up to a minute. After a crash or power loss, reopen LingoSlate and check History: the recording is recovered up to the last moments, and captions up to about 15 seconds before the interruption. A Mac sleep lasting ten minutes also triggers automatic finalization.
 
 ### Disk usage is growing
 

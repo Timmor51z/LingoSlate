@@ -260,7 +260,15 @@ final class AppModel: ObservableObject {
         for audioURL in recoveredURLs {
             guard let sessionID = UUID(
                 uuidString: audioURL.deletingPathExtension().lastPathComponent
-            ), var document = try? await sessionStore.load(id: sessionID) else { continue }
+            ) else { continue }
+            // Older versions could crash before saving the session itself.
+            var document = (try? await sessionStore.load(id: sessionID)) ?? SessionDocument(
+                id: sessionID,
+                configuration: SessionConfiguration(course: Course(name: "恢复的录音")),
+                startedAt: (try? audioURL.resourceValues(
+                    forKeys: [.creationDateKey]
+                ).creationDate) ?? Date()
+            )
             recoveredSessionIDs.insert(sessionID)
             document.audioFileName = audioURL.lastPathComponent
             if let sleepCheckpoint,
@@ -558,6 +566,8 @@ final class AppModel: ObservableObject {
                     }
                 case let .systemAudioMissing(isMissing):
                     await self?.receiveSystemAudioMissing(isMissing)
+                case let .inputDeviceChanged(name):
+                    await self?.receiveInputDeviceChange(name)
                 case let .failed(message):
                     await self?.markFailed(message)
                     return
@@ -1043,6 +1053,8 @@ final class AppModel: ObservableObject {
             let captureStartedAt = Date()
             startedAt = captureStartedAt
             currentDocument?.startedAt = captureStartedAt
+            // A crash before the first caption must still leave a session in History.
+            queueCheckpoint()
         } catch {
             await markFailed(error.localizedDescription)
         }
@@ -1224,6 +1236,11 @@ final class AppModel: ObservableObject {
 
     private func receiveSystemAudioMissing(_ isMissing: Bool) {
         isSystemAudioMissing = isMissing
+    }
+
+    private func receiveInputDeviceChange(_ name: String) {
+        guard lifecycleState == .running, !isStoppingSession else { return }
+        statusMessage = "原来的麦克风已断开，已换用“\(name)”继续录音"
     }
 
     private func receiveCaptureStopped() {

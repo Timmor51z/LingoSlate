@@ -70,6 +70,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
+    /// The strip counts as a visible window, so the Dock icon would otherwise do nothing.
+    func applicationShouldHandleReopen(
+        _ sender: NSApplication,
+        hasVisibleWindows: Bool
+    ) -> Bool {
+        guard model.showsFloatingCaptions else { return true }
+        model.showsFloatingCaptions = false
+        return false
+    }
+
     func applicationShouldTerminate(
         _ sender: NSApplication
     ) -> NSApplication.TerminateReply {
